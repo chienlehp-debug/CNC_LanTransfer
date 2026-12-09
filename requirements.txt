@@ -1,0 +1,8 @@
+# Xử lý hình ảnh và Icon sắc nét
+pillow>=10.0.0
+
+# Giao thức mạng SMB / Windows Share (Syntec / Shanlong)
+smbprotocol>=1.11.0
+
+# Đóng gói tệp thực thi độc lập
+pyinstaller>=6.0.0

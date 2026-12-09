@@ -1,0 +1,35 @@
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Build & Release artifacts
+build/
+dist/
+installer_output/
+*.exe
+*.msi
+*.zip
+*.rar
+*.7z
+
+# Keep core LNC CNC bridge binaries & DLLs so fresh clones work out of the box
+!lnc_engine/*.exe
+!lnc_engine/*.dll
+
+# Runtime logs & temp
+logs/
+*.log
+*.tmp
+*.bak
+Thumbs.db
+desktop.ini
+.DS_Store

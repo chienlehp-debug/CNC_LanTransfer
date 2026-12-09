@@ -1,0 +1,23 @@
+{
+  "default_machine": "cnc_01",
+  "machines": [
+    {
+      "id": "cnc_01",
+      "name": "Rio 2",
+      "protocol": "lnc",
+      "host": "192.168.1.145",
+      "port": 5555,
+      "username": "1111",
+      "password": "1111",
+      "remote_folder": "/",
+      "is_active": true
+    }
+  ],
+  "settings": {
+    "auto_watch": false,
+    "watch_folder": "C:/NC_Output",
+    "play_sound": true,
+    "language": "vi",
+    "last_pc_dir": "C:\\Users\\Admin\\Desktop\\LanCNC"
+  }
+}
