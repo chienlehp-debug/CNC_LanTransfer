@@ -25,7 +25,8 @@ installer_output/
 !lnc_engine/*.exe
 !lnc_engine/*.dll
 
-# Runtime logs & temp
+# Runtime logs, CNC customer job storage & temp
+cnc_storage/
 logs/
 *.log
 *.tmp

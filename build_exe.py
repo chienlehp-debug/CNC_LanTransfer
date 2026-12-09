@@ -167,6 +167,8 @@ def build():
         print(f"    [!] Không thể copy ra Desktop: {e}")
 
     # 4. Biên dịch Bộ Cài Đặt (Setup Installer) bằng Inno Setup
+    setup_archive_dir = PROJECT_ROOT.parent / "Setup" / "App" / "CNC_LanTransfer"
+    setup_archive_dir.mkdir(parents=True, exist_ok=True)
     iscc_path = find_iscc()
     setup_file_v = dist_dir / "CNC_LanTransfer_Setup_v1.02.exe"
     iss_file = PROJECT_ROOT / "installer.iss"
@@ -184,7 +186,8 @@ def build():
             try:
                 shutil.copy2(setup_file_v, desktop_setup_v)
                 shutil.copy2(setup_file_v, desktop_setup)
-                print(f"    -> Đã đồng bộ Bộ Cài Đặt ra Desktop: {desktop_setup_v}")
+                shutil.copy2(setup_file_v, setup_archive_dir / setup_file_v.name)
+                print(f"    -> Đã đồng bộ Bộ Cài Đặt ra Desktop & Setup\\App: {setup_archive_dir / setup_file_v.name}")
             except Exception as e:
                 print(f"    [!] Không thể copy Bộ Cài Đặt ra Desktop: {e}")
         else:
@@ -233,6 +236,7 @@ def build():
         shutil.copy2(portable_zip_dist_v, portable_zip_dist)
         shutil.copy2(portable_zip_dist_v, desktop_zip_v)
         shutil.copy2(portable_zip_dist_v, desktop_zip)
+        shutil.copy2(portable_zip_dist_v, setup_archive_dir / portable_zip_dist_v.name)
     except Exception:
         pass
 
