@@ -10,9 +10,11 @@ CNC LAN Transfer - Giao Diện Kép (Dual-Panel UI) Chuyên Nghiệp
 import os
 import sys
 import time
+import hashlib
 import socket
 import threading
 import webbrowser
+from typing import Any
 from queue import Queue, Empty
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
@@ -32,14 +34,31 @@ from ..core.lnc_client import LNCClient
 from ..core.ftp_client import FTPClient
 from ..core.smb_client import SMBClient
 from .gcode_viewer import GCodePreviewFrame
+from . import theme as T
 
 
 class CNCApp:
     def __init__(self, root):
         self.root = root
-        self.root.title("CNC LAN Transfer v1.02 - Quản Lý, Truyền Tệp & Xem Trước Đường Dao CNC")
-        self.root.geometry("1300x760")
-        self.root.minsize(980, 600)
+        self.root.title(f"CNC LAN Transfer {T.APP_VERSION} - Quản Lý, Truyền Tệp & Xem Trước Đường Dao CNC")
+        self.root.geometry("1320x760")
+        self.root.minsize(780, 500)
+        self.root.configure(bg=T.BG)
+        self._is_maximized = False
+        self._restore_geometry = "1320x760+100+60"
+        self._hwnd = 0
+        self._last_rgn_size = (0, 0)
+        self._resize_grips = []
+        self._drag_move_state = None
+        self._drag_resize_state = None
+        self._last_tree_widths = {}
+        self._topbar_compact = None
+        self._col_resize_jobs = {}
+        self._win_resize_job = None
+
+        # Khung ẩn không viền bo tròn chuẩn ZoneLock (giữ Taskbar + Alt+Tab)
+        if sys.platform == "win32":
+            self.root.overrideredirect(True)
 
         # Trạng thái kết nối & xem trước
         self.is_connected = False
@@ -52,7 +71,7 @@ class CNCApp:
         self.current_machine_id = None
         self.selected_machine_display_var = tk.StringVar()
         self.machine_name_var = tk.StringVar(value="Máy Cắt CNC 1")
-        self.ip_var = tk.StringVar(value="192.168.1.145")
+        self.ip_var = tk.StringVar(value=T.DEFAULT_CNC_HOST)
         self.port_var = tk.StringVar(value="5555")
         self.proto_display_var = tk.StringVar(value="LNC Controller (Khuyên dùng)")
         self.proto_map = {
@@ -65,8 +84,14 @@ class CNCApp:
 
         # Cấu hình & Engine
         self.config_mgr = ConfigManager()
+        saved_geo = self.config_mgr.get_settings().get("last_window_geometry", "")
+        if saved_geo and "x" in saved_geo:
+            try:
+                self.root.geometry(saved_geo)
+            except Exception:
+                pass
         self.engine = TransferEngine(self.config_mgr)
-        self.lnc_client = LNCClient(host="192.168.1.145")
+        self.lnc_client = LNCClient(host=T.DEFAULT_CNC_HOST)
 
         # Thư mục làm việc hiện tại trên PC (Ưu tiên lấy vị trí thư mục lần cuối sử dụng)
         saved_pc_dir = self.config_mgr.get_last_pc_dir()
@@ -97,6 +122,7 @@ class CNCApp:
         # Xây dựng giao diện
         self._setup_style()
         self._build_ui()
+        self._setup_frameless_win32()
         self._load_current_machine()
 
         # Nạp dữ liệu ban đầu
@@ -140,7 +166,7 @@ class CNCApp:
     def get_active_client(self):
         """Trả về client tương ứng với hệ điều khiển hiện tại (LNC, FTP hoặc SMB)."""
         proto = self._get_protocol_key()
-        ip = self.ip_var.get().strip() or "192.168.1.145"
+        ip = self.ip_var.get().strip() or T.DEFAULT_CNC_HOST
         try:
             port = int(self.port_var.get().strip() or 21)
         except Exception:
@@ -168,10 +194,13 @@ class CNCApp:
 
     def _setup_style(self):
         style = ttk.Style()
-        style.theme_use("clam")
-        style.configure("Treeview", font=("Segoe UI", 9), rowheight=24)
-        style.configure("Treeview.Heading", font=("Segoe UI", 9, "bold"), background="#e9ecef")
-        style.map("Treeview", background=[("selected", "#007acc")], foreground=[("selected", "white")])
+        T.apply_ttk_theme(style)
+
+        # Bổ sung style tối cho combobox popdown listbox
+        self.root.option_add("*TCombobox*Listbox.background", T.SURFACE_2)
+        self.root.option_add("*TCombobox*Listbox.foreground", T.TEXT)
+        self.root.option_add("*TCombobox*Listbox.selectBackground", T.SELECT_BG)
+        self.root.option_add("*TCombobox*Listbox.selectForeground", T.SELECT_FG)
 
     def _start_ui_loop(self):
         def _loop():
@@ -190,179 +219,257 @@ class CNCApp:
     def _schedule_ui(self, fn):
         self.ui_queue.put(fn)
 
+    def _btn_kwargs(self, kind="secondary") -> dict[str, Any]:
+        """Trả về bộ màu chuẩn Soft Graphite Crimson cho RoundedButton."""
+        return T.button_preset(kind)
+
     def _build_ui(self):
-        # ======================================================================
-        # 1. THANH TRẠNG THÁI & KẾT NỐI (TOP BAR)
-        # ======================================================================
-        top_frame = tk.LabelFrame(
-            self.root,
-            text=" 1. Kết Nối & Quản Lý Máy CNC Qua Mạng LAN ",
-            font=("Segoe UI", 10, "bold"),
-            padx=10,
-            pady=6
+        # Vỏ bo tròn toàn cửa sổ (viền mảnh #34343C giống ZoneLock)
+        self._shell = T.RoundedPanel(
+            self.root, bg=T.BG, outer_bg=T.BG, border=T.BORDER,
+            radius=12, padx=2, pady=2
         )
-        top_frame.pack(fill="x", padx=10, pady=(6, 4))
+        self._shell.pack(fill="both", expand=True)
+        shell_body = self._shell.body
 
-        # --- HÀNG 1: QUẢN LÝ DANH SÁCH MÁY CNC (TỐI GIẢN: CHỌN THEO TÊN & CÀI ĐẶT BÊN TRONG) ---
-        row1 = tk.Frame(top_frame)
-        row1.pack(fill="x", pady=(0, 4))
+        # ======================================================================
+        # 0. THANH TIÊU ĐỀ ẨN TÍCH HỢP KIỂU ZONELOCK (BO TRÒN, KHÔNG TÁCH RIÊNG)
+        # ======================================================================
+        hdr_panel = T.RoundedPanel(
+            shell_body, bg=T.SURFACE, outer_bg=T.BG, border=T.BORDER,
+            radius=10, padx=12, pady=6
+        )
+        hdr_panel.pack(fill="x", padx=8, pady=(8, 4))
+        hdr = hdr_panel.body
 
-        tk.Label(row1, text="🖥 Chọn Máy CNC:", font=("Segoe UI", 9, "bold")).pack(side="left")
+        # Cụm trái: Icon + Tên + Badge version + Pill trạng thái kết nối
+        hdr_left = tk.Frame(hdr, bg=T.SURFACE)
+        hdr_left.pack(side="left", fill="y")
+
+        self._hdr_icon_photo = None
+        base_dir = Path(sys._MEIPASS) if hasattr(sys, "_MEIPASS") else Path(__file__).resolve().parent.parent.parent
+        hdr_icon_path = base_dir / "assets" / "app_icon.png"
+        if HAS_PIL and hdr_icon_path.exists():
+            try:
+                ico_im = Image.open(hdr_icon_path).convert("RGBA").resize((24, 24), Image.Resampling.LANCZOS)
+                self._hdr_icon_photo = ImageTk.PhotoImage(ico_im)
+                lbl_ico = tk.Label(hdr_left, image=self._hdr_icon_photo, bg=T.SURFACE)
+                lbl_ico.pack(side="left", padx=(0, 8))
+                lbl_ico.bind("<ButtonPress-1>", self._start_window_drag)
+                lbl_ico.bind("<B1-Motion>", self._on_window_drag)
+                lbl_ico.bind("<ButtonRelease-1>", self._end_window_drag)
+                lbl_ico.bind("<Double-Button-1>", lambda e: self._toggle_maximize())
+            except Exception:
+                pass
+
+        lbl_app = tk.Label(
+            hdr_left, text="CNC LAN Transfer", font=("Segoe UI", 11, "bold"),
+            bg=T.SURFACE, fg=T.TEXT
+        )
+        lbl_app.pack(side="left", padx=(0, 7))
+
+        ver_pill = T.RoundedPanel(
+            hdr_left, bg=T.SURFACE_3, outer_bg=T.SURFACE, border=T.BORDER, radius=6, padx=7, pady=2
+        )
+        ver_pill.pack(side="left", padx=(0, 8))
+        lbl_ver = tk.Label(ver_pill.body, text=T.APP_VERSION.lstrip("v"), font=T.FONT_MONO_SM, bg=T.SURFACE_3, fg=T.TEXT_MUTED)
+        lbl_ver.pack()
+
+        self._status_pill = T.RoundedPanel(
+            hdr_left, bg=T.SURFACE_3, outer_bg=T.SURFACE, border=T.BORDER, radius=7, padx=9, pady=2
+        )
+        self._status_pill.pack(side="left", padx=(0, 6))
+        self.status_badge = tk.Label(
+            self._status_pill.body,
+            text="● Đang kết nối...",
+            font=T.FONT_SM_BOLD,
+            bg=T.SURFACE_3,
+            fg=T.TEXT_MUTED
+        )
+        self.status_badge.pack()
+
+        # Cụm phải: Nút thu nhỏ / phóng to / đóng tích hợp cùng thanh bo tròn
+        hdr_right = tk.Frame(hdr, bg=T.SURFACE)
+        hdr_right.pack(side="right", fill="y")
+
+        self.btn_win_min = T.RoundedButton(
+            hdr_right, text="—", font=T.FONT_SM_BOLD, width=30, height=26, radius=7,
+            command=self._minimize_window, **self._btn_kwargs("ghost")
+        )
+        self.btn_win_min.pack(side="left", padx=(0, 4))
+
+        self.btn_win_max = T.RoundedButton(
+            hdr_right, text="□", font=T.FONT_SM_BOLD, width=30, height=26, radius=7,
+            command=self._toggle_maximize, **self._btn_kwargs("ghost")
+        )
+        self.btn_win_max.pack(side="left", padx=(0, 4))
+
+        self.btn_win_close = T.RoundedButton(
+            hdr_right, text="✕", font=T.FONT_SM_BOLD, width=30, height=26, radius=7,
+            command=self._on_close, **self._btn_kwargs("win_close")
+        )
+        self.btn_win_close.pack(side="left")
+
+        # Kéo thả cửa sổ mượt, an toàn từ vùng trống trên thanh tiêu đề (double-click phóng to)
+        for drag_w in (hdr_panel, hdr_panel._bg_canvas, hdr, hdr_left, lbl_app, ver_pill.body, lbl_ver):
+            drag_w.bind("<ButtonPress-1>", self._start_window_drag)
+            drag_w.bind("<B1-Motion>", self._on_window_drag)
+            drag_w.bind("<ButtonRelease-1>", self._end_window_drag)
+            drag_w.bind("<Double-Button-1>", lambda e: self._toggle_maximize())
+
+        # ======================================================================
+        # 1. THANH KẾT NỐI & ĐIỀU KHIỂN (BO TRÒN, TỰ ĐỘNG XUỐNG HÀNG KHI THU NHỎ)
+        # ======================================================================
+        top_card = T.RoundedPanel(
+            shell_body, bg=T.SURFACE, outer_bg=T.BG, border=T.BORDER,
+            radius=10, padx=12, pady=6
+        )
+        top_card.pack(fill="x", padx=8, pady=(0, 5))
+        top_frame = top_card.body
+
+        self._top_left = tk.Frame(top_frame, bg=T.SURFACE)
+        self._top_right = tk.Frame(top_frame, bg=T.SURFACE)
+
+        tk.Label(self._top_left, text="Máy CNC:", font=T.FONT_UI_BOLD, bg=T.SURFACE, fg=T.TEXT_MUTED).pack(side="left")
         self.machine_cb = ttk.Combobox(
-            row1,
+            self._top_left,
             textvariable=self.selected_machine_display_var,
-            width=22,
+            width=18,
             state="readonly",
-            font=("Segoe UI", 9, "bold")
+            font=T.FONT_UI_BOLD
         )
-        self.machine_cb.pack(side="left", padx=(4, 8))
+        self.machine_cb.pack(side="left", padx=(6, 6))
         self.machine_cb.bind("<<ComboboxSelected>>", self._on_machine_selected)
 
-        # Nút Cài Đặt Danh Sách Bên Trong
-        self.btn_manage_machines = tk.Button(
-            row1,
-            text="⚙️ Cài Đặt Danh Sách",
-            font=("Segoe UI", 9, "bold"),
-            bg="#f0f4f8",
-            fg="#0b5ed7",
-            activebackground="#e2e6ea",
-            padx=10,
-            pady=2,
-            relief="groove",
-            cursor="hand2",
-            command=self._open_machine_manager_dialog
+        self.btn_manage_machines = T.RoundedButton(
+            self._top_left, text="Cài Đặt", font=T.FONT_UI_BOLD, padx=10, pady=4, radius=7,
+            command=self._open_machine_manager_dialog, **self._btn_kwargs("red_outline")
         )
-        self.btn_manage_machines.pack(side="left", padx=(0, 12))
+        self.btn_manage_machines.pack(side="left", padx=(0, 8))
 
-        # --- HÀNG 2: KẾT NỐI, GIAO THỨC, TRẠNG THÁI VÀ XEM TRƯỚC ---
-        row2 = tk.Frame(top_frame)
-        row2.pack(fill="x", pady=(2, 0))
-
-        tk.Label(row2, text="Hệ điều khiển:", font=("Segoe UI", 9)).pack(side="left")
+        tk.Label(self._top_left, text="Hệ ĐK:", font=T.FONT_UI_BOLD, bg=T.SURFACE, fg=T.TEXT_MUTED).pack(side="left", padx=(4, 0))
         self.proto_cb = ttk.Combobox(
-            row2,
+            self._top_left,
             textvariable=self.proto_display_var,
             values=list(self.proto_map.keys()),
-            width=24,
+            width=21,
             state="readonly",
-            font=("Segoe UI", 9)
+            font=T.FONT_UI
         )
-        self.proto_cb.pack(side="left", padx=(3, 10))
+        self.proto_cb.pack(side="left", padx=(5, 0))
         self.proto_cb.bind("<<ComboboxSelected>>", self._on_proto_change)
 
-        self.btn_ping = tk.Button(
-            row2,
-            text="⚡ Kết Nối Máy CNC",
-            bg="#28a745",
-            fg="white",
-            font=("Segoe UI", 9, "bold"),
-            padx=12,
-            pady=2,
-            relief="raised",
-            cursor="hand2",
-            command=self._check_connection
+        self.btn_ping = T.RoundedButton(
+            self._top_right, text="⚡ Kết Nối", font=T.FONT_UI_BOLD, padx=11, pady=4, radius=7,
+            command=self._check_connection, **self._btn_kwargs("green")
         )
-        self.btn_ping.pack(side="left", padx=4)
+        self.btn_ping.pack(side="left", padx=(0, 6))
 
-        self.btn_disconnect = tk.Button(
-            row2,
-            text="⏹ Ngắt Kết Nối",
-            bg="#dc3545",
-            fg="white",
-            font=("Segoe UI", 9, "bold"),
-            padx=10,
-            pady=2,
-            relief="raised",
-            cursor="hand2",
-            state="disabled",
-            command=self._disconnect_cnc
+        self.btn_disconnect = T.RoundedButton(
+            self._top_right, text="⏹ Ngắt", font=T.FONT_UI_BOLD, padx=10, pady=4, radius=7,
+            state="disabled", command=self._disconnect_cnc, **self._btn_kwargs("red_outline")
         )
-        self.btn_disconnect.pack(side="left", padx=4)
+        self.btn_disconnect.pack(side="left", padx=(0, 10))
 
-        self.status_badge = tk.Label(
-            row2,
-            text="⚪ Đang kết nối...",
-            font=("Segoe UI", 9, "bold"),
-            fg="#666666"
+        self.btn_toggle_preview = T.RoundedButton(
+            self._top_right, text="Ẩn Xem Trước", font=T.FONT_UI_BOLD, padx=10, pady=4, radius=7,
+            command=self._toggle_preview, **self._btn_kwargs("ghost")
         )
-        self.status_badge.pack(side="left", padx=10)
+        self.btn_toggle_preview.pack(side="right", padx=(4, 0))
 
-        self.btn_toggle_preview = tk.Button(
-            row2,
-            text="👁 Ẩn Xem Trước Dao",
-            font=("Segoe UI", 9, "bold"),
-            bg="#6c757d",
-            fg="white",
-            padx=8,
-            pady=2,
-            relief="raised",
-            cursor="hand2",
-            command=self._toggle_preview
-        )
-        self.btn_toggle_preview.pack(side="right", padx=6)
+        # Mặc định xếp 1 hàng; tự chuyển 2 hàng khi cửa sổ hẹp
+        self._apply_topbar_layout(compact=False)
 
         # ======================================================================
-        # 2. KHU VỰC CHÍNH: BẢNG KÉP (MÁY TÍNH - NÚT CHUYỂN - MÁY CNC)
+        # 2. KHU VỰC CHÍNH: PANEDWINDOW KÉO GIÃN LINH ĐỘNG (PC + CNC | PREVIEW)
         # ======================================================================
-        main_panes = tk.Frame(self.root)
-        main_panes.pack(fill="both", expand=True, padx=10, pady=4)
+        self.main_panes = tk.PanedWindow(
+            shell_body,
+            orient="horizontal",
+            bg=T.BG,
+            bd=0,
+            relief="flat",
+            sashwidth=7,
+            sashrelief="flat",
+            sashpad=1,
+            opaqueresize=True,
+        )
+        self.main_panes.pack(fill="both", expand=True, padx=8, pady=2)
+
+        dual_pane = tk.Frame(self.main_panes, bg=T.BG)
+        dual_pane.columnconfigure(0, weight=1, uniform="files", minsize=210)
+        dual_pane.columnconfigure(1, weight=0, minsize=92)
+        dual_pane.columnconfigure(2, weight=1, uniform="files", minsize=210)
+        dual_pane.rowconfigure(0, weight=1)
+
+        panel_kw: dict[str, Any] = {
+            "bg": T.SURFACE,
+            "outer_bg": T.BG,
+            "border": T.BORDER,
+            "radius": 10,
+            "padx": 10,
+            "pady": 8,
+            "title_fg": T.TEXT,
+            "title_font": T.FONT_TITLE,
+            "accent_dot": True,
+        }
 
         # -------------------------------------------------------------
         # 2.1 BẢNG TRÁI: MÁY TÍNH (PC)
         # -------------------------------------------------------------
-        pc_frame = tk.LabelFrame(
-            main_panes,
-            text=" 📁 Thư Mục Trên Máy Tính (PC) ",
-            font=("Segoe UI", 10, "bold"),
-            padx=8,
-            pady=6
-        )
-        pc_frame.pack(side="left", fill="both", expand=True)
+        pc_panel = T.RoundedPanel(dual_pane, text="Thư Mục Trên Máy Tính (PC)", **panel_kw)
+        pc_panel.grid(row=0, column=0, sticky="nsew")
+        pc_frame = pc_panel.body
 
-        # Thanh đường dẫn PC
-        pc_path_row = tk.Frame(pc_frame)
-        pc_path_row.pack(fill="x", pady=(0, 4))
+        pc_path_row = tk.Frame(pc_frame, bg=T.SURFACE)
+        pc_path_row.pack(fill="x", pady=(0, 6))
+
+        pc_entry_wrap = T.RoundedPanel(
+            pc_path_row, bg=T.SURFACE_2, outer_bg=T.SURFACE, border=T.BORDER, radius=7, padx=8, pady=4
+        )
+        pc_entry_wrap.pack(side="left", fill="x", expand=True, padx=(0, 5))
 
         self.pc_path_var = tk.StringVar(value=str(self.current_pc_dir))
         self.pc_path_entry = tk.Entry(
-            pc_path_row,
+            pc_entry_wrap.body,
             textvariable=self.pc_path_var,
-            font=("Segoe UI", 9),
-            bg="#ffffff"
+            font=T.FONT_MONO_SM,
+            bg=T.SURFACE_2,
+            fg=T.TEXT,
+            insertbackground=T.RED_SOFT_FG,
+            selectbackground=T.SELECT_BG,
+            selectforeground=T.SELECT_FG,
+            relief="flat",
+            bd=0,
+            highlightthickness=0,
         )
-        self.pc_path_entry.pack(side="left", fill="x", expand=True, padx=(0, 4))
+        self.pc_path_entry.pack(fill="x", expand=True)
         self.pc_path_entry.bind("<Return>", lambda e: self._on_pc_path_enter())
 
-        self.btn_up_pc = tk.Button(
-            pc_path_row,
-            text="⬆ Lên trên",
-            font=("Segoe UI", 9),
-            padx=6,
-            command=self._go_up_pc
+        self.btn_up_pc = T.RoundedButton(
+            pc_path_row, text="⬆", font=T.FONT_SM_BOLD, width=28, height=26, radius=6,
+            command=self._go_up_pc, **self._btn_kwargs("secondary")
         )
         self.btn_up_pc.pack(side="left", padx=2)
 
-        self.btn_browse_pc = tk.Button(
-            pc_path_row,
-            text="📂 Chọn Thư Mục",
-            font=("Segoe UI", 9),
-            padx=6,
-            command=self._browse_pc_folder
+        self.btn_browse_pc = T.RoundedButton(
+            pc_path_row, text="Chọn", font=T.FONT_SM_BOLD, padx=8, pady=4, radius=6,
+            command=self._browse_pc_folder, **self._btn_kwargs("secondary")
         )
         self.btn_browse_pc.pack(side="left", padx=2)
 
-        self.btn_refresh_pc = tk.Button(
-            pc_path_row,
-            text="🔄 Làm mới",
-            font=("Segoe UI", 9),
-            padx=6,
-            command=self._refresh_pc_files
+        self.btn_refresh_pc = T.RoundedButton(
+            pc_path_row, text="↻", font=T.FONT_UI_BOLD, width=28, height=26, radius=6,
+            command=self._refresh_pc_files, **self._btn_kwargs("secondary")
         )
-        self.btn_refresh_pc.pack(side="left", padx=2)
+        self.btn_refresh_pc.pack(side="left", padx=(2, 0))
 
-        # Bảng danh sách file trên PC (Treeview)
-        pc_tree_frame = tk.Frame(pc_frame)
-        pc_tree_frame.pack(fill="both", expand=True)
+        # Bảng danh sách file trên PC (bọc trong card bo tròn)
+        pc_tree_card = T.RoundedPanel(
+            pc_frame, bg=T.SURFACE_2, outer_bg=T.SURFACE, border=T.BORDER, radius=8, padx=4, pady=4
+        )
+        pc_tree_card.pack(fill="both", expand=True)
+        pc_tree_frame = pc_tree_card.body
 
         self.pc_tree = ttk.Treeview(
             pc_tree_frame,
@@ -376,131 +483,118 @@ class CNCApp:
         self.pc_tree.heading("date", text="Ngày sửa")
         self.pc_tree.heading("size", text="Dung lượng")
 
-        self.pc_tree.column("name", width=220, anchor="w")
-        self.pc_tree.column("date", width=125, anchor="center")
-        self.pc_tree.column("size", width=85, anchor="e")
+        self.pc_tree.column("name", width=180, minwidth=95, stretch=True, anchor="w")
+        self.pc_tree.column("date", width=116, minwidth=0, stretch=False, anchor="center")
+        self.pc_tree.column("size", width=74, minwidth=58, stretch=False, anchor="e")
+        self.pc_tree.tag_configure("warn_len", foreground=T.AMBER_TEXT)
+        self.pc_tree.bind("<Configure>", lambda e: self._schedule_tree_col_fit(self.pc_tree, "pc"))
 
-        pc_scroll = tk.Scrollbar(pc_tree_frame, orient="vertical", command=self.pc_tree.yview)
+        pc_scroll = ttk.Scrollbar(pc_tree_frame, orient="vertical", command=self.pc_tree.yview)
         self.pc_tree.configure(yscrollcommand=pc_scroll.set)
         self.pc_tree.pack(side="left", fill="both", expand=True)
         pc_scroll.pack(side="right", fill="y")
 
-        # Nút dưới bảng PC
-        pc_btn_row = tk.Frame(pc_frame)
-        pc_btn_row.pack(fill="x", pady=(4, 0))
+        pc_btn_row = tk.Frame(pc_frame, bg=T.SURFACE)
+        pc_btn_row.pack(fill="x", pady=(6, 0))
 
-        tk.Button(
-            pc_btn_row,
-            text="☑ Chọn tất cả",
-            font=("Segoe UI", 9),
-            padx=8,
-            command=lambda: self._select_all_tree(self.pc_tree)
+        T.RoundedButton(
+            pc_btn_row, text="Chọn tất cả", font=T.FONT_SM_BOLD, padx=9, pady=4, radius=6,
+            command=lambda: self._select_all_tree(self.pc_tree), **self._btn_kwargs("secondary")
+        ).pack(side="left", padx=(0, 5))
+
+        T.RoundedButton(
+            pc_btn_row, text="Xóa PC", font=T.FONT_SM_BOLD, padx=9, pady=4, radius=6,
+            command=self._delete_selected_pc, **self._btn_kwargs("red_outline")
         ).pack(side="left", padx=2)
 
-        tk.Button(
-            pc_btn_row,
-            text="✖ Xóa file PC",
-            bg="#dc3545",
-            fg="white",
-            font=("Segoe UI", 9),
-            padx=8,
-            command=self._delete_selected_pc
-        ).pack(side="left", padx=4)
-
-        self.pc_count_lbl = tk.Label(pc_btn_row, text="0 mục", font=("Segoe UI", 9), fg="#555555")
-        self.pc_count_lbl.pack(side="right", padx=4)
+        self.pc_count_lbl = tk.Label(pc_btn_row, text="0 mục", font=T.FONT_MONO_SM, bg=T.SURFACE, fg=T.TEXT_MUTED)
+        self.pc_count_lbl.pack(side="right", padx=2)
 
         # -------------------------------------------------------------
         # 2.2 CỘT GIỮA: CÁC NÚT ĐIỀU HƯỚNG TRUYỀN TẢI
         # -------------------------------------------------------------
-        mid_frame = tk.Frame(main_panes, width=110, padx=6)
-        mid_frame.pack(side="left", fill="y", padx=2)
+        mid_frame = tk.Frame(dual_pane, width=96, bg=T.BG, padx=6)
+        mid_frame.grid(row=0, column=1, sticky="ns")
+        mid_frame.grid_propagate(False)
 
-        # Căn giữa theo chiều dọc
-        mid_inner = tk.Frame(mid_frame)
+        mid_inner = tk.Frame(mid_frame, bg=T.BG)
         mid_inner.place(relx=0.5, rely=0.5, anchor="center")
 
-        self.btn_upload_cnc = tk.Button(
+        self.btn_upload_cnc = T.RoundedButton(
             mid_inner,
             text="→\nNạp CNC",
-            bg="#28a745",
-            fg="white",
-            font=("Segoe UI", 11, "bold"),
-            width=8,
-            pady=10,
-            relief="raised",
-            cursor="hand2",
+            font=T.FONT_UI_BOLD,
+            width=82,
+            height=64,
+            radius=11,
             state="disabled",
-            command=self._upload_selected_to_cnc
+            command=self._upload_selected_to_cnc,
+            **self._btn_kwargs("primary_red")
         )
-        self.btn_upload_cnc.pack(pady=8)
+        self.btn_upload_cnc.pack(pady=7)
 
-        self.btn_download_pc = tk.Button(
+        self.btn_download_pc = T.RoundedButton(
             mid_inner,
-            text="←\nTải về",
-            bg="#17a2b8",
-            fg="white",
-            font=("Segoe UI", 11, "bold"),
-            width=8,
-            pady=10,
-            relief="raised",
-            cursor="hand2",
+            text="←\nTải Về",
+            font=T.FONT_UI_BOLD,
+            width=82,
+            height=64,
+            radius=11,
             state="disabled",
-            command=self._download_selected_to_pc
+            command=self._download_selected_to_pc,
+            **self._btn_kwargs("amber")
         )
-        self.btn_download_pc.pack(pady=8)
+        self.btn_download_pc.pack(pady=7)
+
+        tk.Label(
+            mid_inner,
+            text="Đúp tệp\nnạp / tải",
+            font=T.FONT_SM,
+            bg=T.BG,
+            fg=T.TEXT_DIM,
+            justify="center",
+        ).pack(pady=(5, 0))
 
         # -------------------------------------------------------------
         # 2.3 BẢNG PHẢI: MÁY CNC
         # -------------------------------------------------------------
-        self.cnc_frame = tk.LabelFrame(
-            main_panes,
-            text=" 📠 Máy CNC (192.168.1.145) ",
-            font=("Segoe UI", 10, "bold"),
-            padx=8,
-            pady=6
-        )
-        self.cnc_frame.pack(side="left", fill="both", expand=True)
-        cnc_frame = self.cnc_frame
+        self.cnc_frame = T.RoundedPanel(dual_pane, text=f"Máy CNC ({T.DEFAULT_CNC_HOST})", **panel_kw)
+        self.cnc_frame.grid(row=0, column=2, sticky="nsew")
+        cnc_frame = self.cnc_frame.body
 
-        # Thanh đường dẫn / thư mục trên CNC
-        cnc_path_row = tk.Frame(cnc_frame)
-        cnc_path_row.pack(fill="x", pady=(0, 4))
+        cnc_path_row = tk.Frame(cnc_frame, bg=T.SURFACE)
+        cnc_path_row.pack(fill="x", pady=(0, 6))
 
-        tk.Label(cnc_path_row, text="Thư mục CNC:", font=("Segoe UI", 9, "bold")).pack(side="left")
+        tk.Label(cnc_path_row, text="Đích:", font=T.FONT_SM_BOLD, bg=T.SURFACE, fg=T.TEXT_MUTED).pack(side="left")
         self.cnc_dir_var = tk.StringVar(value="/")
         self.cnc_dir_cb = ttk.Combobox(
             cnc_path_row,
             textvariable=self.cnc_dir_var,
             values=["/"],
-            width=20,
-            font=("Segoe UI", 9)
+            width=12,
+            font=T.FONT_MONO_SM
         )
-        self.cnc_dir_cb.pack(side="left", fill="x", expand=True, padx=(4, 4))
+        self.cnc_dir_cb.pack(side="left", fill="x", expand=True, padx=(5, 5))
         self.cnc_dir_cb.bind("<<ComboboxSelected>>", lambda e: self._refresh_cnc_files())
         self.cnc_dir_cb.bind("<Return>", lambda e: self._refresh_cnc_files())
 
-        self.btn_up_cnc = tk.Button(
-            cnc_path_row,
-            text="⬆ Thư mục cha",
-            font=("Segoe UI", 9),
-            padx=6,
-            command=self._go_up_cnc
+        self.btn_up_cnc = T.RoundedButton(
+            cnc_path_row, text="⬆", font=T.FONT_SM_BOLD, width=28, height=26, radius=6,
+            command=self._go_up_cnc, **self._btn_kwargs("secondary")
         )
         self.btn_up_cnc.pack(side="left", padx=2)
 
-        self.btn_refresh_cnc = tk.Button(
-            cnc_path_row,
-            text="🔄 Làm mới",
-            font=("Segoe UI", 9),
-            padx=6,
-            command=self._refresh_cnc_files
+        self.btn_refresh_cnc = T.RoundedButton(
+            cnc_path_row, text="↻", font=T.FONT_UI_BOLD, width=28, height=26, radius=6,
+            command=self._refresh_cnc_files, **self._btn_kwargs("secondary")
         )
-        self.btn_refresh_cnc.pack(side="left", padx=2)
+        self.btn_refresh_cnc.pack(side="left", padx=(2, 0))
 
-        # Bảng danh sách file trên CNC (Treeview)
-        cnc_tree_frame = tk.Frame(cnc_frame)
-        cnc_tree_frame.pack(fill="both", expand=True)
+        cnc_tree_card = T.RoundedPanel(
+            cnc_frame, bg=T.SURFACE_2, outer_bg=T.SURFACE, border=T.BORDER, radius=8, padx=4, pady=4
+        )
+        cnc_tree_card.pack(fill="both", expand=True)
+        cnc_tree_frame = cnc_tree_card.body
 
         self.cnc_tree = ttk.Treeview(
             cnc_tree_frame,
@@ -514,118 +608,125 @@ class CNCApp:
         self.cnc_tree.heading("date", text="Ngày tạo")
         self.cnc_tree.heading("size", text="Dung lượng")
 
-        self.cnc_tree.column("name", width=220, anchor="w")
-        self.cnc_tree.column("date", width=125, anchor="center")
-        self.cnc_tree.column("size", width=85, anchor="e")
+        self.cnc_tree.column("name", width=180, minwidth=95, stretch=True, anchor="w")
+        self.cnc_tree.column("date", width=116, minwidth=0, stretch=False, anchor="center")
+        self.cnc_tree.column("size", width=74, minwidth=58, stretch=False, anchor="e")
+        self.cnc_tree.bind("<Configure>", lambda e: self._schedule_tree_col_fit(self.cnc_tree, "cnc"))
 
-        cnc_scroll = tk.Scrollbar(cnc_tree_frame, orient="vertical", command=self.cnc_tree.yview)
+        cnc_scroll = ttk.Scrollbar(cnc_tree_frame, orient="vertical", command=self.cnc_tree.yview)
         self.cnc_tree.configure(yscrollcommand=cnc_scroll.set)
         self.cnc_tree.pack(side="left", fill="both", expand=True)
         cnc_scroll.pack(side="right", fill="y")
 
-        # Nút dưới bảng CNC
-        cnc_btn_row = tk.Frame(cnc_frame)
-        cnc_btn_row.pack(fill="x", pady=(4, 0))
+        cnc_btn_row = tk.Frame(cnc_frame, bg=T.SURFACE)
+        cnc_btn_row.pack(fill="x", pady=(6, 0))
 
-        tk.Button(
-            cnc_btn_row,
-            text="☑ Chọn tất cả",
-            font=("Segoe UI", 9),
-            padx=8,
-            command=lambda: self._select_all_tree(self.cnc_tree)
+        T.RoundedButton(
+            cnc_btn_row, text="Chọn tất cả", font=T.FONT_SM_BOLD, padx=9, pady=4, radius=6,
+            command=lambda: self._select_all_tree(self.cnc_tree), **self._btn_kwargs("secondary")
+        ).pack(side="left", padx=(0, 5))
+
+        T.RoundedButton(
+            cnc_btn_row, text="Xóa CNC", font=T.FONT_SM_BOLD, padx=9, pady=4, radius=6,
+            command=self._delete_selected_cnc, **self._btn_kwargs("red_outline")
         ).pack(side="left", padx=2)
 
-        tk.Button(
-            cnc_btn_row,
-            text="✖ Xóa file trên CNC",
-            bg="#dc3545",
-            fg="white",
-            font=("Segoe UI", 9),
-            padx=8,
-            command=self._delete_selected_cnc
-        ).pack(side="left", padx=4)
-
-        self.cnc_count_lbl = tk.Label(cnc_btn_row, text="0 mục", font=("Segoe UI", 9), fg="#555555")
-        self.cnc_count_lbl.pack(side="right", padx=4)
+        self.cnc_count_lbl = tk.Label(cnc_btn_row, text="0 mục", font=T.FONT_MONO_SM, bg=T.SURFACE, fg=T.TEXT_MUTED)
+        self.cnc_count_lbl.pack(side="right", padx=2)
 
         # -------------------------------------------------------------
-        # 2.4 BẢNG PHẢI: XEM TRƯỚC ĐƯỜNG DAO G-CODE (CNC TOOLPATH PREVIEW)
+        # 2.4 BẢNG PHẢI: XEM TRƯỚC ĐƯỜNG DAO G-CODE (KÉO GIÃN ĐƯỢC)
         # -------------------------------------------------------------
-        self.preview_frame = GCodePreviewFrame(main_panes)
-        self.preview_frame.pack(side="left", fill="both", expand=True, padx=(6, 0))
+        self.preview_frame = GCodePreviewFrame(self.main_panes)
+
+        self.main_panes.add(dual_pane, minsize=520, stretch="always")
+        self.main_panes.add(self.preview_frame, minsize=220, stretch="always")
 
         # ======================================================================
-        # 3. TIẾN TRÌNH TRUYỀN TẢI & LOG
+        # 3. TIẾN TRÌNH TRUYỀN TẢI, LOG & LOGO TÁC GIẢ CLV (BO TRÒN DỊU MẮT)
         # ======================================================================
-        bottom_frame = tk.Frame(self.root)
-        bottom_frame.pack(fill="both", expand=False, padx=10, pady=(2, 6))
+        bottom_frame = tk.Frame(shell_body, bg=T.BG)
+        bottom_frame.pack(fill="x", expand=False, padx=8, pady=(5, 7))
 
-        # Thanh tiến trình
-        prog_row = tk.Frame(bottom_frame)
-        prog_row.pack(fill="x", pady=2)
+        prog_row = tk.Frame(bottom_frame, bg=T.BG)
+        prog_row.pack(fill="x", pady=(1, 3))
 
         self.prog_label = tk.Label(
             prog_row,
             text="Sẵn sàng truyền tải dữ liệu.",
-            font=("Segoe UI", 9, "bold"),
-            fg="#333333",
+            font=T.FONT_UI_BOLD,
+            bg=T.BG,
+            fg=T.TEXT,
             anchor="w"
         )
         self.prog_label.pack(side="left")
 
-        self.progress_bar = ttk.Progressbar(bottom_frame, mode="determinate")
-        self.progress_bar.pack(fill="x", pady=(2, 4))
+        self.progress_bar = ttk.Progressbar(bottom_frame, mode="determinate", style="Red.Horizontal.TProgressbar")
+        self.progress_bar.pack(fill="x", pady=(2, 6))
 
-        # Khu vực hàng ngang chứa [Nhật ký truyền tải bên trái] và [Logo + Tạo bởi CLV bên phải]
-        log_and_brand_row = tk.Frame(bottom_frame)
+        log_and_brand_row = tk.Frame(bottom_frame, bg=T.BG)
         log_and_brand_row.pack(fill="x", pady=(0, 2))
 
         # 3.1 Bên Trái: Nhật Ký Truyền Tải (Log)
-        log_frame = tk.LabelFrame(
-            log_and_brand_row,
-            text=" Nhật Ký Truyền Tải (Log) ",
-            font=("Segoe UI", 9, "bold"),
-            padx=8,
-            pady=4
+        log_panel = T.RoundedPanel(
+            log_and_brand_row, text="Nhật Ký Truyền Tải (Log)",
+            bg=T.SURFACE, outer_bg=T.BG, border=T.BORDER,
+            radius=10, padx=10, pady=6, title_fg=T.TEXT_MUTED, title_font=T.FONT_UI_BOLD
         )
-        log_frame.pack(side="left", fill="both", expand=True)
+        log_panel.pack(side="left", fill="both", expand=True)
 
-        self.log_text = tk.Text(log_frame, height=5, font=("Consolas", 9), wrap="word", bg="#f8f9fa")
+        log_inner_card = T.RoundedPanel(
+            log_panel.body, bg=T.SURFACE_2, outer_bg=T.SURFACE, border=T.BORDER, radius=7, padx=6, pady=4
+        )
+        log_inner_card.pack(fill="both", expand=True)
+
+        self.log_text = tk.Text(
+            log_inner_card.body,
+            height=4,
+            font=T.FONT_MONO_SM,
+            wrap="word",
+            bg=T.SURFACE_2,
+            fg=T.TEXT_MUTED,
+            insertbackground=T.RED_SOFT_FG,
+            selectbackground=T.SELECT_BG,
+            selectforeground=T.SELECT_FG,
+            relief="flat",
+            bd=0,
+        )
         self.log_text.pack(side="left", fill="both", expand=True)
 
-        log_scroll = tk.Scrollbar(log_frame, orient="vertical", command=self.log_text.yview)
+        log_scroll = ttk.Scrollbar(log_inner_card.body, orient="vertical", command=self.log_text.yview)
         log_scroll.pack(side="right", fill="y")
         self.log_text.config(yscrollcommand=log_scroll.set)
 
-        # 3.2 Bên Phải: Box Logo & Bản Quyền CLV (Xếp dọc theo cột bên phải Log)
-        author_box = tk.LabelFrame(
+        # 3.2 Bên Phải: Box Logo CLV (Bo tròn, tách nền tối, viền đỏ trầm)
+        author_box = T.RoundedPanel(
             log_and_brand_row,
-            text=" Tác Giả ",
-            font=("Segoe UI", 9, "bold"),
-            fg="#666666",
-            padx=10,
-            pady=4,
+            bg=T.SURFACE,
+            outer_bg=T.BG,
+            border=T.BORDER_RED,
+            radius=10,
+            padx=14,
+            pady=6,
             cursor="hand2"
         )
         author_box.pack(side="right", fill="y", padx=(8, 0))
+        brand_inner = author_box.body
 
-        # Container dọc bên trong box tác giả
-        brand_inner = tk.Frame(author_box, cursor="hand2")
-        brand_inner.pack(expand=True, fill="both")
-
-        # Nạp logo CLV (kích thước lớn)
+        # Nạp logo CLV tách nền tối (giữ tỷ lệ gốc sắc nét)
         self.logo_clv_photo = None
-        logo_path = Path(__file__).resolve().parent.parent.parent / "assets" / "logo_clv.png"
-        if not logo_path.exists() and hasattr(sys, "_MEIPASS"):
-            logo_path = Path(sys._MEIPASS) / "assets" / "logo_clv.png"
+        base_dir = Path(sys._MEIPASS) if hasattr(sys, "_MEIPASS") else Path(__file__).resolve().parent.parent.parent
+        logo_path = base_dir / "assets" / "logo_clv_dark.png"
+        if not logo_path.exists():
+            logo_path = base_dir / "assets" / "logo_clv.png"
 
         if HAS_PIL and logo_path.exists():
             try:
-                img = Image.open(logo_path)
-                img = img.resize((76, 76), Image.Resampling.LANCZOS)
+                img = Image.open(logo_path).convert("RGBA")
+                img.thumbnail((72, 72), Image.Resampling.LANCZOS)
                 self.logo_clv_photo = ImageTk.PhotoImage(img)
-                lbl_logo = tk.Label(brand_inner, image=self.logo_clv_photo, cursor="hand2")
-                lbl_logo.pack(side="top", pady=(0, 4))
+                lbl_logo = tk.Label(brand_inner, image=self.logo_clv_photo, bg=T.SURFACE, cursor="hand2")
+                lbl_logo.pack(side="top", pady=(1, 2))
                 lbl_logo.bind("<Button-1>", lambda e: self._open_author_zalo())
             except Exception:
                 pass
@@ -633,26 +734,293 @@ class CNCApp:
         lbl_author = tk.Label(
             brand_inner,
             text="Tạo bởi CLV",
-            font=("Segoe UI", 11, "bold"),
-            fg="#b30000",
+            font=("Segoe UI", 9, "bold"),
+            bg=T.SURFACE,
+            fg=T.ERROR_TEXT,
             cursor="hand2"
         )
         lbl_author.pack(side="top")
+        lbl_zalo = tk.Label(
+            brand_inner,
+            text="0394096677",
+            font=T.FONT_MONO_SM,
+            bg=T.SURFACE,
+            fg=T.TEXT_DIM,
+            cursor="hand2"
+        )
+        lbl_zalo.pack(side="top")
+        author_box.bind_click(lambda e: self._open_author_zalo())
         lbl_author.bind("<Button-1>", lambda e: self._open_author_zalo())
-        author_box.bind("<Button-1>", lambda e: self._open_author_zalo())
-        brand_inner.bind("<Button-1>", lambda e: self._open_author_zalo())
+        lbl_zalo.bind("<Button-1>", lambda e: self._open_author_zalo())
 
-        # Chú thích phiên bản ở góc dưới
         lbl_info = tk.Label(
             bottom_frame,
-            text="CNC LAN Transfer v1.1 • Hỗ trợ hệ điều khiển LNC / Syntec / Shanlong",
-            font=("Segoe UI", 8),
-            fg="#6c757d",
+            text=f"CNC LAN Transfer {T.APP_VERSION} • Hỗ trợ LNC / Syntec / Shanlong • Auto FTP Fallback",
+            font=T.FONT_SM,
+            bg=T.BG,
+            fg=T.TEXT_DIM,
             anchor="w"
         )
-        lbl_info.pack(fill="x", side="bottom", padx=2, pady=(2, 0))
+        lbl_info.pack(fill="x", side="bottom", padx=4, pady=(4, 0))
 
-        self._log("Phần mềm đã khởi động. Máy CNC đích: 192.168.1.145")
+        # Theo dõi thu phóng cửa sổ để tự co giãn topbar + chiều cao Log + bo tròn góc ngoài
+        self.root.bind("<Configure>", self._on_window_resize)
+        self.root.after(150, self._set_initial_sash)
+
+        self._log(f"Phần mềm đã khởi động ({T.APP_VERSION}). Máy CNC đích: {T.DEFAULT_CNC_HOST}")
+
+    def _setup_frameless_win32(self):
+        """Thiết lập Taskbar, bo tròn góc thật và các cạnh kéo giãn mượt không di ảnh."""
+        if sys.platform != "win32":
+            return
+        self._hwnd = T.setup_frameless_taskbar(self.root)
+        w = max(780, self.root.winfo_width())
+        h = max(500, self.root.winfo_height())
+        self._last_rgn_size = (w, h)
+        T.set_window_round_corners(self._hwnd, w, h, radius=14, enabled=True)
+        self._build_resize_grips()
+
+    def _build_resize_grips(self):
+        """Tạo 8 vùng kéo giãn vô hình quanh mép/góc cửa sổ (di chuyển qua SetWindowPos SWP_NOCOPYBITS)."""
+        specs = [
+            ("w", "size_we", {"x": 0, "y": 14, "width": 5, "relheight": 1.0, "height": -28}),
+            ("e", "size_we", {"relx": 1.0, "x": -5, "y": 14, "width": 5, "relheight": 1.0, "height": -28}),
+            ("n", "size_ns", {"x": 14, "y": 0, "relwidth": 1.0, "width": -28, "height": 5}),
+            ("s", "size_ns", {"x": 14, "rely": 1.0, "y": -5, "relwidth": 1.0, "width": -28, "height": 5}),
+            ("nw", "size_nw_se", {"x": 0, "y": 0, "width": 14, "height": 14}),
+            ("ne", "size_ne_sw", {"relx": 1.0, "x": -14, "y": 0, "width": 14, "height": 14}),
+            ("sw", "size_ne_sw", {"x": 0, "rely": 1.0, "y": -14, "width": 14, "height": 14}),
+            ("se", "size_nw_se", {"relx": 1.0, "x": -14, "rely": 1.0, "y": -14, "width": 14, "height": 14}),
+        ]
+        for edge, cursor, plc in specs:
+            grip = tk.Frame(self.root, bg=T.BG, cursor=cursor, bd=0, highlightthickness=0)
+            grip.place(**plc)
+            grip.lift()
+            grip.bind("<ButtonPress-1>", lambda e, ed=edge: self._on_grip_press(e, ed))
+            grip.bind("<B1-Motion>", self._on_grip_motion)
+            grip.bind("<ButtonRelease-1>", self._on_grip_release)
+            self._resize_grips.append((grip, plc))
+
+    def _set_grips_visible(self, visible: bool):
+        for grip, plc in self._resize_grips:
+            if visible:
+                grip.place(**plc)
+                grip.lift()
+            else:
+                grip.place_forget()
+
+    def _start_window_drag(self, event=None):
+        if self._is_maximized or event is None:
+            return
+        self._drag_move_state = {
+            "sx": event.x_root,
+            "sy": event.y_root,
+            "wx": self.root.winfo_x(),
+            "wy": self.root.winfo_y(),
+            "ww": self.root.winfo_width(),
+            "wh": self.root.winfo_height(),
+            "last_pos": (self.root.winfo_x(), self.root.winfo_y()),
+        }
+
+    def _on_window_drag(self, event=None):
+        st = self._drag_move_state
+        if not st or self._is_maximized or event is None:
+            return
+        nx = st["wx"] + (event.x_root - st["sx"])
+        ny = st["wy"] + (event.y_root - st["sy"])
+
+        # Khóa an toàn trong phạm vi màn hình ảo -> KHÔNG BAO GIỜ bị mất cửa sổ
+        vx, vy, vw, vh = T.get_virtual_screen_bounds()
+        nx = max(vx - st["ww"] + 140, min(vx + vw - 140, nx))
+        ny = max(vy, min(vy + vh - 60, ny))
+
+        if (nx, ny) == st["last_pos"]:
+            return
+        st["last_pos"] = (nx, ny)
+
+        if sys.platform == "win32" and self._hwnd:
+            T.move_window_fast(self._hwnd, nx, ny)
+        else:
+            self.root.geometry(f"+{nx}+{ny}")
+
+    def _end_window_drag(self, event=None):
+        self._drag_move_state = None
+
+    def _minimize_window(self):
+        if sys.platform == "win32":
+            if not self._hwnd:
+                self._hwnd = T.get_hwnd(self.root)
+            T.minimize_window(self._hwnd)
+        else:
+            self.root.iconify()
+
+    def _toggle_maximize(self):
+        if self._is_maximized:
+            self._is_maximized = False
+            self.root.geometry(self._restore_geometry)
+            self.btn_win_max.config(text="□")
+            self._set_grips_visible(True)
+            self.root.update_idletasks()
+            w, h = self.root.winfo_width(), self.root.winfo_height()
+            self._last_rgn_size = (w, h)
+            T.set_window_round_corners(self._hwnd, w, h, radius=14, enabled=True)
+        else:
+            self._restore_geometry = self.root.geometry()
+            self._is_maximized = True
+            wx, wy, ww, wh = T.get_work_area()
+            T.set_window_round_corners(self._hwnd, ww, wh, radius=0, enabled=False)
+            self.root.geometry(f"{ww}x{wh}+{wx}+{wy}")
+            self.btn_win_max.config(text="❐")
+            self._set_grips_visible(False)
+
+    def _on_grip_press(self, event, edge: str):
+        if self._is_maximized:
+            return
+        self._drag_resize_state = {
+            "edge": edge,
+            "sx": event.x_root,
+            "sy": event.y_root,
+            "x": self.root.winfo_x(),
+            "y": self.root.winfo_y(),
+            "w": self.root.winfo_width(),
+            "h": self.root.winfo_height(),
+            "last_t": 0.0,
+        }
+
+    def _on_grip_motion(self, event):
+        st = self._drag_resize_state
+        if not st:
+            return
+        now = time.perf_counter()
+        if now - st["last_t"] < 0.016:  # ~60Hz throttle mượt, không dồn frame
+            return
+        st["last_t"] = now
+
+        dx = event.x_root - st["sx"]
+        dy = event.y_root - st["sy"]
+        edge = st["edge"]
+        min_w, min_h = 780, 500
+        x, y, w, h = st["x"], st["y"], st["w"], st["h"]
+
+        if "e" in edge:
+            w = max(min_w, st["w"] + dx)
+        if "s" in edge:
+            h = max(min_h, st["h"] + dy)
+        if "w" in edge:
+            nw = max(min_w, st["w"] - dx)
+            x = st["x"] + (st["w"] - nw)
+            w = nw
+        if "n" in edge:
+            nh = max(min_h, st["h"] - dy)
+            y = st["y"] + (st["h"] - nh)
+            h = nh
+
+        if (x, y, w, h) == st.get("last_rect"):
+            return
+        st["last_rect"] = (x, y, w, h)
+
+        if sys.platform == "win32" and self._hwnd:
+            # Không gọi SetWindowRgn & không dùng SWP_NOCOPYBITS trong lúc kéo để tránh giật/nháy
+            T.resize_window_fast(self._hwnd, x, y, w, h)
+        else:
+            self.root.geometry(f"{w}x{h}+{x}+{y}")
+
+    def _on_grip_release(self, event=None):
+        if self._drag_resize_state:
+            self._drag_resize_state = None
+            self.root.update_idletasks()
+            w, h = self.root.winfo_width(), self.root.winfo_height()
+            if not self._is_maximized and self._hwnd:
+                self._last_rgn_size = (w, h)
+                T.set_window_round_corners(self._hwnd, w, h, radius=14, enabled=True)
+            self._apply_responsive_window()
+
+    def _apply_topbar_layout(self, compact: bool):
+        if self._topbar_compact == compact:
+            return
+        self._topbar_compact = compact
+        self._top_left.pack_forget()
+        self._top_right.pack_forget()
+        if compact:
+            self._top_left.pack(fill="x", pady=(0, 5))
+            self._top_right.pack(fill="x")
+        else:
+            self._top_left.pack(side="left")
+            self._top_right.pack(side="right")
+
+    def _on_window_resize(self, event=None):
+        if event is not None and event.widget is not self.root:
+            return
+        # Đang kéo cạnh resize hoặc đang di chuyển cửa sổ -> bỏ qua SetWindowRgn để giữ 60fps mượt
+        if self._drag_move_state is not None:
+            return
+        w, h = event.width if event else self.root.winfo_width(), event.height if event else self.root.winfo_height()
+        if (
+            self._drag_resize_state is None
+            and not self._is_maximized
+            and self._hwnd
+            and w > 40
+            and h > 40
+            and (w, h) != self._last_rgn_size
+        ):
+            self._last_rgn_size = (w, h)
+            T.set_window_round_corners(self._hwnd, w, h, radius=14, enabled=True)
+        if self._win_resize_job is not None:
+            try:
+                self.root.after_cancel(self._win_resize_job)
+            except Exception:
+                pass
+        self._win_resize_job = self.root.after(80, self._apply_responsive_window)
+
+    def _apply_responsive_window(self):
+        self._win_resize_job = None
+        w = self.root.winfo_width()
+        h = self.root.winfo_height()
+        if w < 100 or h < 100:
+            return
+        self._apply_topbar_layout(compact=(w < 960))
+        target_log_h = 3 if h < 600 else (4 if h < 760 else 5)
+        try:
+            if int(self.log_text.cget("height")) != target_log_h:
+                self.log_text.config(height=target_log_h)
+        except Exception:
+            pass
+
+    def _set_initial_sash(self):
+        """Đặt vị trí thanh kéo ban đầu ~68% cho PC+CNC và ~32% cho G-Code Preview."""
+        try:
+            if self.preview_visible and len(self.main_panes.panes()) >= 2:
+                total_w = self.main_panes.winfo_width()
+                if total_w > 600:
+                    self.main_panes.sash_place(0, int(total_w * 0.68), 0)
+        except Exception:
+            pass
+
+    def _schedule_tree_col_fit(self, tree, key):
+        old_job = self._col_resize_jobs.get(key)
+        if old_job is not None:
+            try:
+                tree.after_cancel(old_job)
+            except Exception:
+                pass
+        self._col_resize_jobs[key] = tree.after(45, lambda: self._fit_tree_columns(tree, key))
+
+    def _fit_tree_columns(self, tree, key):
+        self._col_resize_jobs.pop(key, None)
+        tw = tree.winfo_width()
+        if tw < 80 or abs(tw - self._last_tree_widths.get(key, -99)) < 4:
+            return
+        self._last_tree_widths[key] = tw
+        size_w = 72
+        if tw < 305:
+            tree.column("date", width=0, minwidth=0, stretch=False)
+            tree.column("size", width=size_w, minwidth=56, stretch=False)
+            tree.column("name", width=max(90, tw - size_w - 6))
+        else:
+            date_w = 114
+            tree.column("date", width=date_w, minwidth=90, stretch=False)
+            tree.column("size", width=size_w, minwidth=58, stretch=False)
+            tree.column("name", width=max(120, tw - date_w - size_w - 6))
 
     def _open_author_zalo(self):
         """Mở đường dẫn Zalo liên hệ của CLV."""
@@ -688,10 +1056,12 @@ class CNCApp:
             pass
 
     def _on_close(self):
-        """Xử lý khi đóng ứng dụng: lưu lại đường dẫn thư mục PC lần cuối."""
+        """Xử lý khi đóng ứng dụng: lưu lại đường dẫn thư mục PC và kích thước cửa sổ lần cuối."""
         try:
             if hasattr(self, "current_pc_dir") and self.current_pc_dir and self.current_pc_dir.exists():
                 self.config_mgr.set_last_pc_dir(self.current_pc_dir)
+            if not getattr(self, "_is_maximized", False) and self.root.state() == "normal":
+                self.config_mgr.update_settings({"last_window_geometry": self.root.geometry()})
         except Exception:
             pass
         self.root.destroy()
@@ -723,13 +1093,17 @@ class CNCApp:
     def _toggle_preview(self):
         """Bật / tắt ô xem trước đường dao CNC."""
         if self.preview_visible:
-            self.preview_frame.pack_forget()
+            try:
+                self.main_panes.forget(self.preview_frame)
+            except Exception:
+                pass
             self.preview_visible = False
-            self.btn_toggle_preview.config(text="👁 Mở Xem Trước Dao", bg="#007acc")
+            self.btn_toggle_preview.config(text="Mở Xem Trước", bg=T.RED_SOFT_BG, fg=T.RED_SOFT_FG)
         else:
-            self.preview_frame.pack(side="left", fill="both", expand=True, padx=(6, 0))
+            self.main_panes.add(self.preview_frame, minsize=220, stretch="always")
             self.preview_visible = True
-            self.btn_toggle_preview.config(text="👁 Ẩn Xem Trước Dao", bg="#6c757d")
+            self.btn_toggle_preview.config(text="Ẩn Xem Trước", bg=T.SURFACE, fg=T.TEXT_MUTED)
+            self.root.after(40, self._set_initial_sash)
             self.preview_frame.reset_view()
 
     def _on_pc_select(self, event=None):
@@ -825,14 +1199,24 @@ class CNCApp:
             )
 
         items = self.lnc_client.list_local_files(folder)
+        remote_cur = self.cnc_dir_var.get().strip() or "/"
         for it in items:
-            name_display = f"📂 {it['name']}" if it["is_folder"] else f"📄 {it['name']}"
-            size_display = "<Thư mục>" if it["is_folder"] else f"{it['size']:,}"
+            if it["is_folder"]:
+                exceeds, _ = LNCClient.folder_exceeds_lnc_limit(it["path"], remote_cur)
+                tag_tuple = ("warn_len",) if exceeds else ()
+                suffix = " [FTP >21]" if exceeds else ""
+                name_display = f"📂 {it['name']}{suffix}"
+                size_display = "<DIR>"
+            else:
+                tag_tuple = ()
+                name_display = f"📄 {it['name']}"
+                size_display = f"{it['size']:,}"
             self.pc_tree.insert(
                 "",
                 "end",
                 iid=it["path"],
-                values=(name_display, it["date"], size_display)
+                values=(name_display, it["date"], size_display),
+                tags=tag_tuple
             )
 
         self.pc_count_lbl.config(text=f"{len(items)} mục")
@@ -891,23 +1275,26 @@ class CNCApp:
             self.preview_frame.load_file(local_cand)
             return
 
-        # 2. Hoặc kiểm tra trong bộ nhớ đệm preview cache
+        # 2. Hoặc kiểm tra trong bộ nhớ đệm preview cache (kèm hash IP + thư mục để tránh trùng tên file giữa 2 folder)
         import tempfile
         cache_dir = Path(tempfile.gettempdir()) / "cnc_lan_preview_cache"
         cache_dir.mkdir(parents=True, exist_ok=True)
-        cached_file = cache_dir / raw_name
+        remote_folder = self.cnc_dir_var.get().strip() or "/"
+        ip_cur = self.ip_var.get().strip() or T.DEFAULT_CNC_HOST
+        cache_key = hashlib.md5(f"{ip_cur}|{remote_folder}".encode("utf-8")).hexdigest()[:10]
+        sub_cache_dir = cache_dir / cache_key
+        sub_cache_dir.mkdir(parents=True, exist_ok=True)
+        cached_file = sub_cache_dir / raw_name
 
         if cached_file.exists() and cached_file.stat().st_size > 0:
             self.preview_frame.load_file(cached_file)
             return
 
         # 3. Tải tệp tạm thời từ máy CNC về bộ nhớ đệm để phân tích
-        remote_folder = self.cnc_dir_var.get().strip() or "/"
-
         def _fetch_cnc_preview():
             self._schedule_ui(lambda: self.preview_frame.clear(f"⏳ Đang đọc bản vẽ '{raw_name}' từ máy CNC..."))
             client = self.get_active_client()
-            ok, msg = client.download_file_to_pc(raw_name, dest_dir=cache_dir, remote_folder=remote_folder)
+            ok, msg = client.download_file_to_pc(raw_name, dest_dir=sub_cache_dir, remote_folder=remote_folder)
             if ok and cached_file.exists():
                 self._schedule_ui(lambda: self.preview_frame.load_file(cached_file))
             else:
@@ -967,7 +1354,7 @@ class CNCApp:
             remote_query = f"ncfiles_0/{clean_dir}" if not clean_dir.startswith("ncfiles_0") else clean_dir
             display_path = f"/{clean_dir}"
 
-        ip = self.ip_var.get().strip() or "192.168.1.145"
+        ip = self.ip_var.get().strip() or T.DEFAULT_CNC_HOST
         self.lnc_client.host = ip
         self._log(f"Đang đồng bộ thư mục '{display_path}' trên máy CNC ({ip})...")
         self.btn_refresh_cnc.config(state="disabled")
@@ -994,7 +1381,7 @@ class CNCApp:
 
                 if items:
                     self.is_connected = True
-                    self.status_badge.config(text=f"🟢 Đã kết nối ({ip})", fg="#28a745")
+                    self.status_badge.config(text=f"● Đã kết nối ({ip})", fg=T.GREEN_TEXT)
                     self.btn_ping.config(state="disabled")
                     self.btn_disconnect.config(state="normal")
                     self.btn_upload_cnc.config(state="normal")
@@ -1056,7 +1443,7 @@ class CNCApp:
             is_folder = "📂" in disp_name or item_name.startswith("/")
             items_to_delete.append((item_name, is_folder))
 
-        cur_ip = self.ip_var.get().strip() or "192.168.1.145"
+        cur_ip = self.ip_var.get().strip() or T.DEFAULT_CNC_HOST
         self.lnc_client.host = cur_ip
         self._log(f"Đang xóa {len(selected)} mục trên máy CNC ({cur_ip})...")
         remote_dir = self.cnc_dir_var.get().strip() or "/"
@@ -1149,12 +1536,8 @@ class CNCApp:
         for p_str in selected:
             p_obj = Path(p_str)
             cands = [p_obj.name, p_obj.name.lower()]
-            if proto in ("lnc", "auto"):
-                norm_n = (
-                    LNCClient.normalize_folder_name(p_obj.name)
-                    if p_obj.is_dir()
-                    else LNCClient.normalize_file_name(p_obj.name)
-                )
+            if proto in ("lnc", "auto") and not p_obj.is_dir():
+                norm_n = LNCClient.normalize_file_name(p_obj.name)
                 cands.extend([norm_n, norm_n.lower()])
             if any(c in existing_cnc for c in cands):
                 conflicts.append(p_obj.name)
@@ -1177,7 +1560,7 @@ class CNCApp:
                 return
 
         self._save_machine_from_ui()
-        ip = self.ip_var.get().strip() or "192.168.1.145"
+        ip = self.ip_var.get().strip() or T.DEFAULT_CNC_HOST
         self._upload_results = []
         self._log(f"Bắt đầu nạp {len(selected)} mục từ PC sang Máy CNC ({ip})...")
         self.btn_upload_cnc.config(state="disabled")
@@ -1244,7 +1627,7 @@ class CNCApp:
                 is_folder = "📂" in disp_name or name.startswith("/")
 
                 def _update_prog(i=idx, n=name):
-                    self.prog_label.config(text=f"Đang tải [{i}/{total_items}]: {n}...", fg="#007acc")
+                    self.prog_label.config(text=f"Đang tải [{i}/{total_items}]: {n}...", fg=T.TEAL_TEXT)
                     self.progress_bar["value"] = int((i / total_items) * 100)
                 self._schedule_ui(_update_prog)
 
@@ -1268,7 +1651,7 @@ class CNCApp:
 
             def _dl_done():
                 self.btn_download_pc.config(state="normal")
-                self.prog_label.config(text=f"✔ Hoàn thành tải {downloaded}/{total_items} mục về máy tính.", fg="#28a745")
+                self.prog_label.config(text=f"✔ Hoàn thành tải {downloaded}/{total_items} mục về máy tính.", fg=T.GREEN_TEXT)
                 self._refresh_pc_files()
                 messagebox.showinfo("Tải về thành công", f"Đã tải {downloaded}/{total_items} mục từ máy CNC về máy tính:\n{dest_dir}")
 
@@ -1291,7 +1674,7 @@ class CNCApp:
                 "id": "cnc_01",
                 "name": "Máy Cắt CNC 1",
                 "protocol": "lnc",
-                "host": "192.168.1.145",
+                "host": T.DEFAULT_CNC_HOST,
                 "port": 5555,
                 "remote_folder": "/",
                 "is_active": True
@@ -1309,7 +1692,7 @@ class CNCApp:
         display_list = []
         for m in machines:
             nm = m.get("name", "Máy CNC").strip() or "Máy CNC"
-            disp = nm if name_counts[nm] == 1 else f"{nm} ({m.get('host', '192.168.1.145')})"
+            disp = nm if name_counts[nm] == 1 else f"{nm} ({m.get('host', T.DEFAULT_CNC_HOST)})"
             display_list.append(disp)
             self.machine_display_to_id[disp] = m.get("id")
 
@@ -1318,7 +1701,7 @@ class CNCApp:
         # Chọn máy đang active hoặc máy đầu tiên
         active_m = self.config_mgr.get_active_machine() or machines[0]
         act_name = active_m.get("name", "Máy CNC").strip() or "Máy CNC"
-        active_disp = act_name if name_counts.get(act_name, 1) == 1 else f"{act_name} ({active_m.get('host', '192.168.1.145')})"
+        active_disp = act_name if name_counts.get(act_name, 1) == 1 else f"{act_name} ({active_m.get('host', T.DEFAULT_CNC_HOST)})"
         self.selected_machine_display_var.set(active_disp)
         self._load_machine_details(active_m)
 
@@ -1328,7 +1711,7 @@ class CNCApp:
             return
         self.current_machine_id = m.get("id")
         name = m.get("name", "Máy CNC")
-        host = m.get("host", "192.168.1.145")
+        host = m.get("host", T.DEFAULT_CNC_HOST)
         port = m.get("port", 5555)
         proto = m.get("protocol", "lnc")
 
@@ -1373,7 +1756,7 @@ class CNCApp:
     def _save_current_machine(self):
         """Lưu lại tên máy và địa chỉ IP do người dùng chỉnh sửa."""
         name = self.machine_name_var.get().strip() or "Máy CNC"
-        ip = self.ip_var.get().strip() or "192.168.1.145"
+        ip = self.ip_var.get().strip() or T.DEFAULT_CNC_HOST
         try:
             port = int(self.port_var.get().strip() or 5555)
         except ValueError:
@@ -1409,7 +1792,9 @@ class CNCApp:
         dlg.transient(self.root)
         dlg.grab_set()
 
-        # Cố gắng đặt icon cho dialog
+        # Cố gắng đặt icon & dark titlebar cho dialog
+        dlg.configure(bg=T.BG)
+        T.apply_dark_titlebar(dlg)
         if hasattr(self, "icon_path") and self.icon_path and self.icon_path.exists():
             try:
                 dlg.iconbitmap(default=str(self.icon_path))
@@ -1417,39 +1802,52 @@ class CNCApp:
                 pass
 
         # Header Frame
-        head_f = tk.Frame(dlg, bg="#f8f9fa", padx=14, pady=10, relief="groove", bd=1)
-        head_f.pack(fill="x", padx=10, pady=(8, 4))
+        head_f = T.RoundedPanel(
+            dlg, bg=T.SURFACE, outer_bg=T.BG, border=T.BORDER,
+            radius=10, padx=14, pady=10, accent_top=T.RED
+        )
+        head_f.pack(fill="x", padx=10, pady=(8, 6))
         tk.Label(
-            head_f,
-            text="⚙️ Cài Đặt & Quản Lý Danh Sách Máy CNC",
+            head_f.body,
+            text="Cài Đặt & Quản Lý Danh Sách Máy CNC",
             font=("Segoe UI", 11, "bold"),
-            bg="#f8f9fa",
-            fg="#0d47a1"
+            bg=T.SURFACE,
+            fg=T.TEXT
         ).pack(anchor="w")
         tk.Label(
-            head_f,
+            head_f.body,
             text="Thêm máy CNC mới, điều chỉnh địa chỉ IP, cổng kết nối và loại hệ điều khiển.\nDanh sách này được đồng bộ trực tiếp ra ô chọn ở màn hình chính.",
-            font=("Segoe UI", 9),
-            bg="#f8f9fa",
-            fg="#495057"
+            font=T.FONT_UI,
+            bg=T.SURFACE,
+            fg=T.TEXT_MUTED
         ).pack(anchor="w", pady=(2, 0))
 
         # Body Frame: Left (List) & Right (Form)
-        body_f = tk.Frame(dlg, padx=10, pady=4)
+        body_f = tk.Frame(dlg, bg=T.BG, padx=10, pady=4)
         body_f.pack(fill="both", expand=True)
 
+        dlg_panel_kw: dict[str, Any] = {
+            "bg": T.SURFACE,
+            "outer_bg": T.BG,
+            "border": T.BORDER,
+            "radius": 10,
+            "title_fg": T.TEXT,
+            "title_font": T.FONT_UI_BOLD,
+            "accent_dot": True,
+        }
+
         # --- CỘT TRÁI: DANH SÁCH MÁY CNC ---
-        left_frame = tk.LabelFrame(
-            body_f,
-            text=" 📋 Danh Sách Máy CNC ",
-            font=("Segoe UI", 9, "bold"),
-            padx=8,
-            pady=8
+        left_panel = T.RoundedPanel(body_f, text="Danh Sách Máy CNC", padx=10, pady=8, **dlg_panel_kw)
+        left_panel.pack(side="left", fill="both", expand=False, padx=(0, 6))
+        left_frame = left_panel.body
+
+        tree_card = T.RoundedPanel(
+            left_frame, bg=T.SURFACE_2, outer_bg=T.SURFACE, border=T.BORDER, radius=8, padx=4, pady=4
         )
-        left_frame.pack(side="left", fill="both", expand=False, padx=(0, 6))
+        tree_card.pack(side="top", fill="both", expand=True)
 
         tree_cols = ("name", "ip_port", "proto")
-        tree = ttk.Treeview(left_frame, columns=tree_cols, show="headings", height=12, selectmode="browse")
+        tree = ttk.Treeview(tree_card.body, columns=tree_cols, show="headings", height=12, selectmode="browse")
         tree.heading("name", text="Tên Máy")
         tree.heading("ip_port", text="Địa Chỉ IP : Cổng")
         tree.heading("proto", text="Hệ ĐK")
@@ -1458,24 +1856,19 @@ class CNCApp:
         tree.column("ip_port", width=135, anchor="center")
         tree.column("proto", width=75, anchor="center")
 
-        sb = ttk.Scrollbar(left_frame, orient="vertical", command=tree.yview)
+        sb = ttk.Scrollbar(tree_card.body, orient="vertical", command=tree.yview)
         tree.configure(yscrollcommand=sb.set)
-        tree.pack(side="top", fill="both", expand=True)
-        sb.pack(in_=tree, side="right", fill="y")
+        tree.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
 
         # Nút thao tác dưới danh sách
-        btn_left_f = tk.Frame(left_frame, pady=6)
+        btn_left_f = tk.Frame(left_frame, bg=T.SURFACE, pady=6)
         btn_left_f.pack(fill="x")
 
         # --- CỘT PHẢI: CHI TIẾT CẤU HÌNH ---
-        right_frame = tk.LabelFrame(
-            body_f,
-            text=" ⚙️ Chi Tiết Cấu Hình Máy ",
-            font=("Segoe UI", 9, "bold"),
-            padx=14,
-            pady=10
-        )
-        right_frame.pack(side="right", fill="both", expand=True)
+        right_panel = T.RoundedPanel(body_f, text="Chi Tiết Cấu Hình Máy", padx=14, pady=10, **dlg_panel_kw)
+        right_panel.pack(side="right", fill="both", expand=True)
+        right_frame = right_panel.body
 
         # Form variables
         var_m_id = tk.StringVar()
@@ -1487,18 +1880,31 @@ class CNCApp:
         var_user = tk.StringVar(value="1111")
         var_pwd = tk.StringVar(value="1111")
 
-        grid_f = tk.Frame(right_frame)
+        grid_f = tk.Frame(right_frame, bg=T.SURFACE)
         grid_f.pack(fill="x", pady=2)
 
+        entry_kw: dict[str, Any] = {
+            "bg": T.SURFACE_2,
+            "fg": T.TEXT,
+            "insertbackground": T.RED_HOVER,
+            "selectbackground": T.SELECT_BG,
+            "selectforeground": T.SELECT_FG,
+            "relief": "solid",
+            "bd": 1,
+            "highlightthickness": 1,
+            "highlightbackground": T.BORDER,
+            "highlightcolor": T.RED,
+        }
+
         # 1. Tên máy
-        tk.Label(grid_f, text="Tên máy CNC:", font=("Segoe UI", 9, "bold")).grid(row=0, column=0, sticky="w", pady=5)
-        e_name = tk.Entry(grid_f, textvariable=var_name, font=("Segoe UI", 9, "bold"), fg="#004085")
-        e_name.grid(row=0, column=1, columnspan=2, sticky="ew", pady=5)
+        tk.Label(grid_f, text="Tên máy CNC:", font=T.FONT_UI_BOLD, bg=T.SURFACE, fg=T.TEXT_MUTED).grid(row=0, column=0, sticky="w", pady=5)
+        e_name = tk.Entry(grid_f, textvariable=var_name, font=T.FONT_UI_BOLD, **entry_kw)
+        e_name.grid(row=0, column=1, columnspan=2, sticky="ew", pady=5, ipady=2)
 
         # 2. IP & Dò IP
-        tk.Label(grid_f, text="Địa chỉ IP:", font=("Segoe UI", 9, "bold")).grid(row=1, column=0, sticky="w", pady=5)
-        e_ip = tk.Entry(grid_f, textvariable=var_ip, font=("Segoe UI", 9, "bold"), fg="#0056b3")
-        e_ip.grid(row=1, column=1, sticky="ew", pady=5)
+        tk.Label(grid_f, text="Địa chỉ IP:", font=T.FONT_UI_BOLD, bg=T.SURFACE, fg=T.TEXT_MUTED).grid(row=1, column=0, sticky="w", pady=5)
+        e_ip = tk.Entry(grid_f, textvariable=var_ip, font=T.FONT_MONO, **entry_kw)
+        e_ip.grid(row=1, column=1, sticky="ew", pady=5, ipady=2)
 
         def _on_ip_found_from_scan(found_ip, found_type=""):
             var_ip.set(found_ip)
@@ -1512,33 +1918,26 @@ class CNCApp:
                 var_proto_disp.set("LNC Controller (Khuyên dùng)")
                 var_port.set("5555")
 
-        btn_scan = tk.Button(
-            grid_f,
-            text="🔍 Dò IP LAN",
-            font=("Segoe UI", 8, "bold"),
-            bg="#fff3cd",
-            fg="#856404",
-            relief="groove",
-            cursor="hand2",
-            padx=6,
-            pady=1,
-            command=lambda: self._scan_network_for_cnc(on_ip_selected=_on_ip_found_from_scan)
+        btn_scan = T.RoundedButton(
+            grid_f, text="Dò IP LAN", font=T.FONT_SM_BOLD, padx=10, pady=4, radius=6,
+            command=lambda: self._scan_network_for_cnc(on_ip_selected=_on_ip_found_from_scan),
+            **self._btn_kwargs("red_outline")
         )
         btn_scan.grid(row=1, column=2, padx=(6, 0), sticky="w")
 
         # 3. Cổng
-        tk.Label(grid_f, text="Cổng kết nối:", font=("Segoe UI", 9)).grid(row=2, column=0, sticky="w", pady=5)
-        e_port = tk.Entry(grid_f, textvariable=var_port, font=("Segoe UI", 9))
-        e_port.grid(row=2, column=1, sticky="w", pady=5)
+        tk.Label(grid_f, text="Cổng kết nối:", font=T.FONT_UI, bg=T.SURFACE, fg=T.TEXT_MUTED).grid(row=2, column=0, sticky="w", pady=5)
+        e_port = tk.Entry(grid_f, textvariable=var_port, font=T.FONT_MONO, **entry_kw)
+        e_port.grid(row=2, column=1, sticky="w", pady=5, ipady=2)
 
         # 4. Hệ điều khiển
-        tk.Label(grid_f, text="Hệ điều khiển:", font=("Segoe UI", 9, "bold")).grid(row=3, column=0, sticky="w", pady=5)
+        tk.Label(grid_f, text="Hệ điều khiển:", font=T.FONT_UI_BOLD, bg=T.SURFACE, fg=T.TEXT_MUTED).grid(row=3, column=0, sticky="w", pady=5)
         cb_proto = ttk.Combobox(
             grid_f,
             textvariable=var_proto_disp,
             values=list(self.proto_map.keys()),
             state="readonly",
-            font=("Segoe UI", 9)
+            font=T.FONT_UI
         )
         cb_proto.grid(row=3, column=1, columnspan=2, sticky="ew", pady=5)
 
@@ -1558,25 +1957,25 @@ class CNCApp:
         cb_proto.bind("<<ComboboxSelected>>", _on_dlg_proto_change)
 
         # 5. Thư mục trên CNC
-        tk.Label(grid_f, text="Thư mục trên CNC:", font=("Segoe UI", 9)).grid(row=4, column=0, sticky="w", pady=5)
-        e_folder = tk.Entry(grid_f, textvariable=var_folder, font=("Segoe UI", 9))
-        e_folder.grid(row=4, column=1, columnspan=2, sticky="ew", pady=5)
+        tk.Label(grid_f, text="Thư mục trên CNC:", font=T.FONT_UI, bg=T.SURFACE, fg=T.TEXT_MUTED).grid(row=4, column=0, sticky="w", pady=5)
+        e_folder = tk.Entry(grid_f, textvariable=var_folder, font=T.FONT_MONO, **entry_kw)
+        e_folder.grid(row=4, column=1, columnspan=2, sticky="ew", pady=5, ipady=2)
 
         # 6. Tài khoản / Mật khẩu (FTP/SMB)
-        tk.Label(grid_f, text="Tài khoản / MK:", font=("Segoe UI", 9)).grid(row=5, column=0, sticky="w", pady=5)
-        creds_f = tk.Frame(grid_f)
+        tk.Label(grid_f, text="Tài khoản / MK:", font=T.FONT_UI, bg=T.SURFACE, fg=T.TEXT_MUTED).grid(row=5, column=0, sticky="w", pady=5)
+        creds_f = tk.Frame(grid_f, bg=T.SURFACE)
         creds_f.grid(row=5, column=1, columnspan=2, sticky="ew", pady=5)
-        tk.Entry(creds_f, textvariable=var_user, width=12, font=("Segoe UI", 9)).pack(side="left")
-        tk.Label(creds_f, text=" / ", font=("Segoe UI", 9)).pack(side="left")
-        tk.Entry(creds_f, textvariable=var_pwd, width=12, font=("Segoe UI", 9), show="*").pack(side="left")
+        tk.Entry(creds_f, textvariable=var_user, width=12, font=T.FONT_MONO, **entry_kw).pack(side="left", ipady=2)
+        tk.Label(creds_f, text=" / ", font=T.FONT_UI, bg=T.SURFACE, fg=T.TEXT_MUTED).pack(side="left")
+        tk.Entry(creds_f, textvariable=var_pwd, width=12, font=T.FONT_MONO, show="*", **entry_kw).pack(side="left", ipady=2)
 
         grid_f.columnconfigure(1, weight=1)
 
-        lbl_status = tk.Label(right_frame, text="", font=("Segoe UI", 9, "bold"), fg="#28a745")
+        lbl_status = tk.Label(right_frame, text="", font=T.FONT_UI_BOLD, bg=T.SURFACE, fg=T.GREEN_TEXT)
         lbl_status.pack(fill="x", pady=6)
 
         # Action buttons for right frame
-        act_f = tk.Frame(right_frame)
+        act_f = tk.Frame(right_frame, bg=T.SURFACE)
         act_f.pack(fill="x", pady=(8, 0))
 
         def _populate_form(m):
@@ -1584,7 +1983,7 @@ class CNCApp:
                 return
             var_m_id.set(m.get("id", ""))
             var_name.set(m.get("name", "Máy CNC"))
-            var_ip.set(m.get("host", "192.168.1.145"))
+            var_ip.set(m.get("host", T.DEFAULT_CNC_HOST))
             var_port.set(str(m.get("port", 5555)))
             var_folder.set(m.get("remote_folder", "/"))
             var_user.set(m.get("username", "1111"))
@@ -1604,7 +2003,7 @@ class CNCApp:
             for m in machines:
                 m_id = m.get("id")
                 name = m.get("name", "Máy CNC")
-                host = m.get("host", "192.168.1.145")
+                host = m.get("host", T.DEFAULT_CNC_HOST)
                 port = m.get("port", 5555)
                 proto = m.get("protocol", "lnc").upper()
                 item_id = tree.insert("", "end", iid=m_id, values=(name, f"{host}:{port}", proto))
@@ -1634,7 +2033,7 @@ class CNCApp:
             if not m_id:
                 return
             name = var_name.get().strip() or "Máy CNC"
-            ip = var_ip.get().strip() or "192.168.1.145"
+            ip = var_ip.get().strip() or T.DEFAULT_CNC_HOST
             try:
                 port = int(var_port.get().strip() or 5555)
             except ValueError:
@@ -1659,7 +2058,7 @@ class CNCApp:
                 self._load_machine_details(curr)
 
             self._refresh_machine_combobox()
-            lbl_status.config(text=f"✓ Đã lưu máy '{name}' ({ip})!", fg="#28a745")
+            lbl_status.config(text=f"✓ Đã lưu máy '{name}' ({ip})!", fg=T.GREEN_TEXT)
             self._log(f"✓ Cấu hình máy CNC '{name}' ({ip}) đã được lưu lại.")
 
         def _test_conn_dialog():
@@ -1668,7 +2067,7 @@ class CNCApp:
                 port = int(var_port.get().strip() or 5555)
             except ValueError:
                 port = 5555
-            lbl_status.config(text=f"⏳ Đang kiểm tra kết nối đến {ip}:{port}...", fg="#e67e22")
+            lbl_status.config(text=f"⏳ Đang kiểm tra kết nối đến {ip}:{port}...", fg=T.AMBER_TEXT)
             dlg.update_idletasks()
 
             def _run_test():
@@ -1685,11 +2084,11 @@ class CNCApp:
 
                 def _update_ui():
                     if reachable and port_open:
-                        lbl_status.config(text=f"✓ Kết nối TỐT! Máy CNC {ip}:{port} đang sẵn sàng.", fg="#28a745")
+                        lbl_status.config(text=f"✓ Kết nối TỐT! Máy CNC {ip}:{port} đang sẵn sàng.", fg=T.GREEN_TEXT)
                     elif reachable and not port_open:
-                        lbl_status.config(text=f"⚠️ Có Ping tới {ip} nhưng Cổng {port} chưa mở! (Kiểm tra lại máy CNC)", fg="#d35400")
+                        lbl_status.config(text=f"⚠️ Có Ping tới {ip} nhưng Cổng {port} chưa mở! (Kiểm tra lại máy CNC)", fg=T.AMBER_TEXT)
                     else:
-                        lbl_status.config(text=f"❌ Không kết nối được {ip}. Máy CNC đang tắt hoặc rút dây mạng.", fg="#dc3545")
+                        lbl_status.config(text=f"❌ Không kết nối được {ip}. Máy CNC đang tắt hoặc rút dây mạng.", fg=T.ERROR_TEXT)
 
                 self.ui_queue.put(_update_ui)
 
@@ -1717,7 +2116,7 @@ class CNCApp:
             _refresh_tree(select_id=new_id)
             e_name.focus_set()
             e_name.select_range(0, tk.END)
-            lbl_status.config(text=f"+ Đã thêm máy mới '{new_name}'. Hãy nhập IP rồi bấm Lưu!", fg="#0b5ed7")
+            lbl_status.config(text=f"+ Đã thêm máy mới '{new_name}'. Hãy nhập IP rồi bấm Lưu!", fg=T.TEAL_TEXT)
 
         def _delete_machine_dialog():
             sel = tree.selection()
@@ -1740,7 +2139,7 @@ class CNCApp:
             self.config_mgr.delete_machine(m_id)
             _refresh_tree()
             self._refresh_machine_combobox()
-            lbl_status.config(text=f"🗑 Đã xóa máy '{name}'.", fg="#6c757d")
+            lbl_status.config(text=f"🗑 Đã xóa máy '{name}'.", fg=T.TEXT_MUTED)
 
         def _activate_machine_dialog():
             sel = tree.selection()
@@ -1756,207 +2155,102 @@ class CNCApp:
             self._load_machine_details(curr)
             self._refresh_machine_combobox()
             name = curr.get("name", "Máy CNC")
-            lbl_status.config(text=f"⭐ Đã kích hoạt máy '{name}' làm việc trên màn hình chính!", fg="#0b5ed7")
+            lbl_status.config(text=f"⭐ Đã kích hoạt máy '{name}' làm việc trên màn hình chính!", fg=T.TEAL_TEXT)
 
         # Nút bấm bên trái
-        btn_add = tk.Button(
-            btn_left_f,
-            text="➕ Thêm Máy Mới",
-            font=("Segoe UI", 9, "bold"),
-            bg="#e8f5e9",
-            fg="#1b5e20",
-            relief="groove",
-            cursor="hand2",
-            padx=6,
-            pady=2,
-            command=_add_machine_dialog
+        btn_add = T.RoundedButton(
+            btn_left_f, text="+ Thêm Mới", font=T.FONT_SM_BOLD, padx=9, pady=4, radius=6,
+            command=_add_machine_dialog, **self._btn_kwargs("green")
         )
         btn_add.pack(side="left", padx=2)
 
-        btn_del = tk.Button(
-            btn_left_f,
-            text="🗑 Xóa",
-            font=("Segoe UI", 9),
-            bg="#ffebee",
-            fg="#b71c1c",
-            relief="groove",
-            cursor="hand2",
-            padx=6,
-            pady=2,
-            command=_delete_machine_dialog
+        btn_del = T.RoundedButton(
+            btn_left_f, text="Xóa", font=T.FONT_SM_BOLD, padx=9, pady=4, radius=6,
+            command=_delete_machine_dialog, **self._btn_kwargs("red_outline")
         )
         btn_del.pack(side="left", padx=2)
 
-        btn_use = tk.Button(
-            btn_left_f,
-            text="⭐ Dùng Máy Này",
-            font=("Segoe UI", 9, "bold"),
-            bg="#e3f2fd",
-            fg="#0d47a1",
-            relief="groove",
-            cursor="hand2",
-            padx=6,
-            pady=2,
-            command=_activate_machine_dialog
+        btn_use = T.RoundedButton(
+            btn_left_f, text="Dùng Máy Này", font=T.FONT_SM_BOLD, padx=9, pady=4, radius=6,
+            command=_activate_machine_dialog, **self._btn_kwargs("secondary")
         )
         btn_use.pack(side="left", padx=2)
 
         # Nút bấm bên phải
-        btn_save = tk.Button(
-            act_f,
-            text="💾 Lưu Thay Đổi",
-            font=("Segoe UI", 9, "bold"),
-            bg="#0d6efd",
-            fg="white",
-            padx=14,
-            pady=3,
-            relief="raised",
-            cursor="hand2",
-            command=_save_machine_from_dialog
+        btn_save = T.RoundedButton(
+            act_f, text="Lưu Thay Đổi", font=T.FONT_UI_BOLD, padx=14, pady=5, radius=7,
+            command=_save_machine_from_dialog, **self._btn_kwargs("primary_red")
         )
         btn_save.pack(side="left", padx=(0, 6))
 
-        btn_test = tk.Button(
-            act_f,
-            text="⚡ Thử Kết Nối (Ping)",
-            font=("Segoe UI", 9),
-            bg="#f8f9fa",
-            fg="#212529",
-            padx=10,
-            pady=3,
-            relief="groove",
-            cursor="hand2",
-            command=_test_conn_dialog
+        btn_test = T.RoundedButton(
+            act_f, text="Thử Kết Nối (Ping)", font=T.FONT_UI, padx=12, pady=5, radius=7,
+            command=_test_conn_dialog, **self._btn_kwargs("secondary")
         )
         btn_test.pack(side="left")
 
         # Bottom Frame
-        bottom_f = tk.Frame(dlg, padx=12, pady=10)
+        bottom_f = tk.Frame(dlg, bg=T.BG, padx=12, pady=10)
         bottom_f.pack(fill="x", side="bottom")
 
-        btn_close = tk.Button(
-            bottom_f,
-            text="✓ Hoàn Tất & Đóng",
-            font=("Segoe UI", 9, "bold"),
-            bg="#6c757d",
-            fg="white",
-            padx=16,
-            pady=4,
-            relief="raised",
-            cursor="hand2",
-            command=dlg.destroy
+        btn_close = T.RoundedButton(
+            bottom_f, text="Hoàn Tất & Đóng", font=T.FONT_UI_BOLD, padx=16, pady=5, radius=7,
+            command=dlg.destroy, **self._btn_kwargs("secondary")
         )
         btn_close.pack(side="right")
 
         # Khởi động nạp dữ liệu vào tree
         _refresh_tree(select_id=getattr(self, "current_machine_id", None))
 
-    def _add_new_machine(self):
-        """Thêm một cấu hình máy CNC mới vào danh sách."""
-        machines = self.config_mgr.get_machines()
-        idx = len(machines) + 1
-        new_name = f"Máy Cắt CNC {idx}"
-        new_id = f"cnc_{int(time.time() * 1000)}"
-        new_host = f"192.168.1.{145 + len(machines)}"
-
-        new_m = {
-            "id": new_id,
-            "name": new_name,
-            "protocol": "lnc",
-            "host": new_host,
-            "port": 5555,
-            "username": "1111",
-            "password": "1111",
-            "remote_folder": "/",
-            "is_active": True
-        }
-        self.config_mgr.add_or_update_machine(new_m)
-        self.config_mgr.set_active_machine(new_id)
-        self._refresh_machine_combobox()
-
-        self._log(f"+ Đã thêm máy mới: '{new_name}'. Hãy bấm '⚙️ Cài Đặt Danh Sách' để điều chỉnh thông số.")
-        if hasattr(self, "name_entry"):
-            self.name_entry.focus_set()
-            self.name_entry.select_range(0, tk.END)
-
-    def _delete_current_machine(self):
-        """Xóa cấu hình máy CNC đang chọn."""
-        machines = self.config_mgr.get_machines()
-        if len(machines) <= 1:
-            messagebox.showwarning("Không Thể Xóa", "Hệ thống cần ít nhất một cấu hình máy CNC, không thể xóa máy cuối cùng!")
-            return
-
-        m_id = getattr(self, "current_machine_id", None)
-        curr = self.config_mgr.get_machine(m_id)
-        name = curr.get("name", "Máy CNC") if curr else "máy này"
-
-        confirm = messagebox.askyesno(
-            "Xác Nhận Xóa Máy CNC",
-            f"Bạn có chắc chắn muốn xóa cấu hình '{name}' khỏi danh sách không?",
-            icon="warning"
-        )
-        if not confirm:
-            return
-
-        if self.is_connected:
-            self._disconnect_cnc()
-
-        self.config_mgr.delete_machine(m_id)
-        self._refresh_machine_combobox()
-        self._log(f"🗑 Đã xóa cấu hình máy: '{name}'.")
-
-    def _on_ip_entry_change(self, event=None):
-        """Tự động đồng bộ địa chỉ IP ngay khi người dùng gõ vào ô IP."""
-        new_ip = self.ip_var.get().strip()
-        if new_ip:
-            self.lnc_client.host = new_ip
-            m_id = getattr(self, "current_machine_id", None)
-            if m_id:
-                curr = self.config_mgr.get_machine(m_id)
-                if curr:
-                    curr["host"] = new_ip
-
     def _scan_network_for_cnc(self, on_ip_selected=None):
         """Cửa sổ Dò Tìm IP Máy CNC và Chẩn Đoán Mạng LAN."""
         dlg = tk.Toplevel(self.root)
-        dlg.title("🔍 Dò Tìm Máy CNC Trong Mạng LAN & Chẩn Đoán Mạng")
+        dlg.title("Dò Tìm Máy CNC Trong Mạng LAN & Chẩn Đoán Mạng")
         dlg.geometry("660x430")
         dlg.minsize(580, 360)
+        dlg.configure(bg=T.BG)
+        T.apply_dark_titlebar(dlg)
         dlg.transient(self.root)
         dlg.grab_set()
 
         local_ips = LNCClient.get_local_ips()
-        top_box = tk.Frame(dlg, padx=12, pady=8, bg="#f8f9fa", bd=1, relief="groove")
-        top_box.pack(fill="x", padx=10, pady=8)
+        top_card = T.RoundedPanel(
+            dlg, bg=T.SURFACE, outer_bg=T.BG, border=T.BORDER, radius=10, padx=12, pady=8, accent_top=T.RED
+        )
+        top_card.pack(fill="x", padx=10, pady=8)
+        top_box = top_card.body
 
         tk.Label(
             top_box,
-            text="📡 Dò quét thiết bị CNC kết nối mạng LAN (LNC, Syntec, FTP):",
-            font=("Segoe UI", 10, "bold"),
-            bg="#f8f9fa",
-            fg="#0d47a1"
+            text="Dò quét thiết bị CNC kết nối mạng LAN (LNC, Syntec, FTP):",
+            font=T.FONT_TITLE,
+            bg=T.SURFACE,
+            fg=T.TEXT
         ).pack(anchor="w")
 
         tk.Label(
             top_box,
             text=f"• IP Máy tính hiện tại: {', '.join(local_ips) if local_ips else 'Chưa kết nối mạng'}",
-            font=("Consolas", 9),
-            bg="#f8f9fa",
-            fg="#333333"
+            font=T.FONT_MONO,
+            bg=T.SURFACE,
+            fg=T.TEXT_MUTED
         ).pack(anchor="w")
 
         status_lbl = tk.Label(
             top_box,
             text="⏳ Đang quét mạng LAN tìm máy CNC, vui lòng chờ trong giây lát...",
             font=("Segoe UI", 9, "italic"),
-            bg="#f8f9fa",
-            fg="#e67e22"
+            bg=T.SURFACE,
+            fg=T.AMBER_TEXT
         )
         status_lbl.pack(anchor="w", pady=(2, 0))
 
         # Bảng danh sách thiết bị tìm thấy
-        tree_frame = tk.Frame(dlg, padx=10)
-        tree_frame.pack(fill="both", expand=True)
+        tree_card = T.RoundedPanel(
+            dlg, bg=T.SURFACE_2, outer_bg=T.BG, border=T.BORDER, radius=10, padx=6, pady=6
+        )
+        tree_card.pack(fill="both", expand=True, padx=10)
+        tree_frame = tree_card.body
 
         cols = ("ip", "type", "mac", "port")
         scan_tree = ttk.Treeview(tree_frame, columns=cols, show="headings", height=8, selectmode="browse")
@@ -1975,7 +2269,7 @@ class CNCApp:
         scan_tree.pack(side="left", fill="both", expand=True)
         sb.pack(side="right", fill="y")
 
-        btn_frame = tk.Frame(dlg, padx=10, pady=10)
+        btn_frame = tk.Frame(dlg, bg=T.BG, padx=10, pady=10)
         btn_frame.pack(fill="x")
 
         def _select_and_connect():
@@ -2009,50 +2303,37 @@ class CNCApp:
             self._save_current_machine()
             self._check_connection()
 
-        btn_apply = tk.Button(
-            btn_frame,
-            text="✔ Chọn Máy Này & Kết Nối Ngay",
-            font=("Segoe UI", 9, "bold"),
-            bg="#28a745",
-            fg="white",
-            padx=12,
-            pady=4,
-            relief="raised",
-            cursor="hand2",
-            command=_select_and_connect
+        btn_apply = T.RoundedButton(
+            btn_frame, text="Chọn Máy Này & Kết Nối Ngay", font=T.FONT_UI_BOLD, padx=14, pady=5, radius=7,
+            command=_select_and_connect, **self._btn_kwargs("primary_red")
         )
         btn_apply.pack(side="left", padx=4)
 
-        btn_rescan = tk.Button(
-            btn_frame,
-            text="🔄 Quét Lại",
-            font=("Segoe UI", 9),
-            padx=10,
-            pady=4,
-            command=lambda: threading.Thread(target=_do_scan, daemon=True).start()
+        btn_rescan = T.RoundedButton(
+            btn_frame, text="Quét Lại", font=T.FONT_UI, padx=12, pady=5, radius=7,
+            command=lambda: threading.Thread(target=_do_scan, daemon=True).start(),
+            **self._btn_kwargs("secondary")
         )
         btn_rescan.pack(side="left", padx=4)
 
-        btn_close = tk.Button(
-            btn_frame,
-            text="Đóng",
-            font=("Segoe UI", 9),
-            padx=10,
-            pady=4,
-            command=dlg.destroy
+        btn_close = T.RoundedButton(
+            btn_frame, text="Đóng", font=T.FONT_UI, padx=12, pady=5, radius=7,
+            command=dlg.destroy, **self._btn_kwargs("ghost")
         )
         btn_close.pack(side="right", padx=4)
 
         def _do_scan():
-            status_lbl.config(text="⏳ Đang dò quét mạng LAN, vui lòng đợi...", fg="#e67e22")
-            for it in scan_tree.get_children():
-                scan_tree.delete(it)
+            def _prep_ui():
+                status_lbl.config(text="⏳ Đang dò quét mạng LAN, vui lòng đợi...", fg=T.AMBER_TEXT)
+                for it in scan_tree.get_children():
+                    scan_tree.delete(it)
 
+            self._schedule_ui(_prep_ui)
             devices = LNCClient.scan_network_cnc(timeout_sec=3.0)
 
             def _show_results():
                 if devices:
-                    status_lbl.config(text=f"✔ Đã tìm thấy {len(devices)} thiết bị có cổng mở trong mạng LAN!", fg="#28a745")
+                    status_lbl.config(text=f"✔ Đã tìm thấy {len(devices)} thiết bị có cổng mở trong mạng LAN!", fg=T.GREEN_TEXT)
                     for d in devices:
                         scan_tree.insert("", "end", values=(d["ip"], d["type"], d["mac"], d["port"]))
                     first = scan_tree.get_children()[0]
@@ -2060,7 +2341,7 @@ class CNCApp:
                 else:
                     status_lbl.config(
                         text=f"❌ Không tìm thấy máy CNC. Hãy kiểm tra cáp mạng LAN hoặc lệch dải mạng (IP PC: {', '.join(local_ips)}).",
-                        fg="#dc3545"
+                        fg=T.ERROR_TEXT
                     )
 
             self._schedule_ui(_show_results)
@@ -2076,7 +2357,7 @@ class CNCApp:
             curr["id"] = f"cnc_{int(time.time() * 1000)}"
 
         name = self.machine_name_var.get().strip() or curr.get("name", "Máy CNC")
-        ip = self.ip_var.get().strip() or "192.168.1.145"
+        ip = self.ip_var.get().strip() or T.DEFAULT_CNC_HOST
         try:
             port = int(self.port_var.get().strip() or 5555)
         except ValueError:
@@ -2108,12 +2389,12 @@ class CNCApp:
 
     def _check_connection(self):
         machine = self._save_machine_from_ui()
-        ip = machine.get("host", "").strip() or "192.168.1.145"
+        ip = machine.get("host", "").strip() or T.DEFAULT_CNC_HOST
         name = machine.get("name", "Máy CNC")
         proto = machine.get("protocol", "lnc")
 
         self.btn_ping.config(state="disabled")
-        self.status_badge.config(text=f"⏳ Đang kết nối: {name} ({ip})...", fg="#e67e22")
+        self.status_badge.config(text=f"⏳ Đang kết nối: {name} ({ip})...", fg=T.AMBER_TEXT)
         self.root.update_idletasks()
 
         def test_worker():
@@ -2210,19 +2491,19 @@ class CNCApp:
             def update_ui():
                 if success:
                     self.is_connected = True
-                    self.status_badge.config(text=f"🟢 Đã kết nối: {name} ({ip})", fg="#28a745")
+                    self.status_badge.config(text=f"● Đã kết nối: {name} ({ip})", fg=T.GREEN_TEXT)
                     self.btn_ping.config(state="disabled")
                     self.btn_disconnect.config(state="normal")
                     self.btn_upload_cnc.config(state="normal")
                     self.btn_download_pc.config(state="normal")
                     if hasattr(self, "cnc_frame"):
-                        self.cnc_frame.config(text=f" 📠 Máy CNC: {name} ({ip}) ")
+                        self.cnc_frame.config(text=f"  Máy CNC: {name} ({ip})  ")
                     self._log(f"Kết nối '{name}' ({ip}) THÀNH CÔNG:\n{msg}")
                     # Tự động nạp danh sách file trên CNC
                     self._refresh_cnc_files()
                 else:
                     self.is_connected = False
-                    self.status_badge.config(text=f"🔴 Mất kết nối: {name} ({ip})", fg="#dc3545")
+                    self.status_badge.config(text=f"● Mất kết nối: {name} ({ip})", fg=T.ERROR_TEXT)
                     self.btn_ping.config(state="normal")
                     self.btn_disconnect.config(state="disabled")
                     self.btn_upload_cnc.config(state="disabled")
@@ -2241,11 +2522,11 @@ class CNCApp:
     def _disconnect_cnc(self):
         """Ngắt kết nối với máy CNC và làm sạch bảng CNC."""
         name = self.machine_name_var.get().strip() or "Máy CNC"
-        ip = self.ip_var.get().strip() or "192.168.1.145"
+        ip = self.ip_var.get().strip() or T.DEFAULT_CNC_HOST
         self.is_connected = False
-        self.status_badge.config(text=f"🔴 Đã ngắt kết nối: {name}", fg="#dc3545")
+        self.status_badge.config(text=f"● Đã ngắt kết nối: {name}", fg=T.ERROR_TEXT)
         self.btn_disconnect.config(state="disabled")
-        self.btn_ping.config(state="normal", text="⚡ Kết Nối Máy CNC")
+        self.btn_ping.config(state="normal", text="⚡ Kết Nối")
         self.btn_upload_cnc.config(state="disabled")
         self.btn_download_pc.config(state="disabled")
 
@@ -2254,7 +2535,7 @@ class CNCApp:
             self.cnc_tree.delete(item)
         self.cnc_count_lbl.config(text="0 mục (Đã ngắt kết nối)")
 
-        self.prog_label.config(text=f"Đã ngắt kết nối với {name}.", fg="#666666")
+        self.prog_label.config(text=f"Đã ngắt kết nối với {name}.", fg=T.TEXT_MUTED)
         self.progress_bar["value"] = 0
         self._log(f"Đã ngắt kết nối với {name} ({ip}).")
 
@@ -2265,7 +2546,7 @@ class CNCApp:
         def _ui():
             kind = "thư mục" if is_folder else "tệp"
             curr_name = self.machine_name_var.get().strip() or machine_name
-            self.prog_label.config(text=f"Đang nạp {kind}: {item_name} sang {curr_name}...", fg="#007acc")
+            self.prog_label.config(text=f"Đang nạp {kind}: {item_name} sang {curr_name}...", fg=T.TEAL_TEXT)
             self.progress_bar["value"] = 0
             self._log(f"Đang nạp {kind}: {item_name} -> {curr_name}")
         self._schedule_ui(_ui)
@@ -2284,11 +2565,11 @@ class CNCApp:
 
             if success:
                 self.progress_bar["value"] = 100
-                self.prog_label.config(text=f"✔ Hoàn thành nạp: {item_name}", fg="#28a745")
+                self.prog_label.config(text=f"✔ Hoàn thành nạp: {item_name}", fg=T.GREEN_TEXT)
                 self._log(f"✔ THÀNH CÔNG: {item_name} - {message}")
                 self.root.bell()
             else:
-                self.prog_label.config(text=f"✖ Thất bại: {item_name}", fg="#dc3545")
+                self.prog_label.config(text=f"✖ Thất bại: {item_name}", fg=T.ERROR_TEXT)
                 self._log(f"✖ LỖI: {item_name} - {message}")
 
             if self.engine.queue.empty():

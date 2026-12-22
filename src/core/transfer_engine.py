@@ -95,6 +95,43 @@ class TransferEngine:
         m = (msg or "").lower()
         return any(k in m for k in ("ket noi", "kết nối", "socket", "timeout", "hết thời gian"))
 
+    def _try_ftp_folder_fallback(self, machine, item_path, remote_folder, reason):
+        """Thử nạp nguyên tên thư mục qua FTP (2100/21) khi vượt giới hạn 31 byte ASCII của LNC scif_dll.dll."""
+        host = machine.get("host", "192.168.1.145")
+        username = machine.get("username", "1111")
+        password = machine.get("password", "1111")
+        last_err = ""
+        ftp_base = "/" if not remote_folder or remote_folder in ("/", "ncfiles_0") else remote_folder
+
+        for port in (2100, 21):
+            try:
+                if self.on_progress:
+                    self.on_progress(5, f"Thư mục vượt 31 byte LNC — đang thử nạp nguyên tên qua FTP ({host}:{port})...")
+                ftp_client = FTPClient(host=host, port=port, username=username, password=password, timeout=4)
+
+                def _fb_cb(idx, total, filename, sent, total_f):
+                    pct = int((idx - 1) / max(total, 1) * 100 + (sent / max(total_f, 1)) * (100 / max(total, 1)))
+                    if self.on_progress:
+                        self.on_progress(pct, f"[FTP:{port} {idx}/{total}] {filename}")
+
+                ok, ftp_msg = ftp_client.upload_folder(
+                    item_path, ftp_base, progress_callback=_fb_cb, cancel_event=self.cancel_event
+                )
+                if ok:
+                    return True, f"Đã nạp nguyên tên thư mục '{item_path.name}' qua FTP ({host}:{port}) — KHÔNG rút gọn tên. {ftp_msg}"
+                last_err = f"Cổng {port}: {ftp_msg}"
+            except InterruptedError:
+                raise
+            except Exception as e:
+                last_err = f"Cổng {port}: {e}"
+
+        return (
+            False,
+            f"Không thể nạp nguyên tên thư mục '{item_path.name}' (không rút gọn tên):\n"
+            f"• LNC (Port 5555): {reason}\n"
+            f"• FTP fallback (2100/21): {last_err or 'Không thể kết nối'}"
+        )
+
     def _worker_loop(self):
         while not self.queue.empty():
             if self.cancel_event.is_set():
@@ -144,20 +181,26 @@ class TransferEngine:
                 if protocol in ["lnc", "lnc_comm", "lnc controller"]:
                     client = LNCClient(host=machine.get("host", "192.168.1.145"))
                     if is_folder:
-                        def lnc_folder_cb(idx, total, filename, *args):
-                            pct = int((idx / max(total, 1)) * 100)
-                            if self.on_progress:
-                                self.on_progress(pct, f"[{idx}/{total}] Đang truyền thư mục: {filename}")
+                        exceeds, reason = LNCClient.folder_exceeds_lnc_limit(item_path, remote_folder)
+                        if exceeds:
+                            success, msg = self._try_ftp_folder_fallback(machine, item_path, remote_folder, reason)
+                        else:
+                            def lnc_folder_cb(idx, total, filename, *args):
+                                pct = int((idx / max(total, 1)) * 100)
+                                if self.on_progress:
+                                    self.on_progress(pct, f"[{idx}/{total}] Đang truyền thư mục: {filename}")
 
-                        # LncBridge upload_folder tu dong kiem tra & don sach thu muc dich neu da ton tai trong cung 1 phien
-                        success, msg = client.upload_folder(
-                            item_path, parent_folder=remote_folder, progress_callback=lnc_folder_cb, cancel_event=self.cancel_event
-                        )
-                        if not success and self._should_retry_conn(msg):
-                            time.sleep(1.2)
+                            # LncBridge upload_folder tu dong kiem tra & don sach thu muc dich neu da ton tai trong cung 1 phien
                             success, msg = client.upload_folder(
                                 item_path, parent_folder=remote_folder, progress_callback=lnc_folder_cb, cancel_event=self.cancel_event
                             )
+                            if not success and ("PATH_TOO_LONG" in msg or "s1=30, s2=15" in msg):
+                                success, msg = self._try_ftp_folder_fallback(machine, item_path, remote_folder, msg)
+                            elif not success and self._should_retry_conn(msg):
+                                time.sleep(1.2)
+                                success, msg = client.upload_folder(
+                                    item_path, parent_folder=remote_folder, progress_callback=lnc_folder_cb, cancel_event=self.cancel_event
+                                )
                     elif len(batch_files) > 1:
                         def lnc_batch_cb(idx, tot, fn):
                             pct = int((idx / max(tot, 1)) * 100)

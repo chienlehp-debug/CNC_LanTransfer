@@ -1,38 +1,55 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """
-Script đóng gói toàn diện CNC LAN Transfer (Bản cuối - Release Build):
-1. Tự động đóng các tiến trình CNC_LanTransfer đang chạy để tránh khóa file.
-2. Biên dịch lại động cơ LncBridge.exe (C# .NET x86, không hiện CMD).
-3. Đóng gói tệp chạy độc lập CNC_LanTransfer.exe bằng PyInstaller.
-4. Đóng gói Trình Cài Đặt Chuẩn Windows CNC_LanTransfer_Setup.exe bằng Inno Setup.
-5. Đóng gói Bản Nén Di Động CNC_LanTransfer_Portable.zip.
-6. Đồng bộ toàn bộ sản phẩm ra Desktop để sử dụng ngay.
-
-Cách dùng: python build_exe.py
+Script đóng gói toàn diện CNC LAN Transfer v1.03 (Release Build):
+1. Tự động đóng tiến trình CNC_LanTransfer.exe đang chạy.
+2. Biên dịch lại LncBridge.exe (C# .NET x86, /target:winexe).
+3. Build PyInstaller HOÀN TOÀN trên ổ NTFS cục bộ (%TEMP%) để tránh lỗi DriveFS.
+4. Đóng gói Trình cài đặt Inno Setup: CNC_LanTransfer_Setup_v1.03.exe.
+5. Đóng gói Bản nén di động: CNC_LanTransfer_Portable_v1.03.zip.
+6. Đồng bộ bản phát hành vào H:\\My Drive\\AI_Antigravity\\Setup\\App\\CNC_LanTransfer\\
+   và xác thực SHA-256 + CArchiveReader toàn vẹn.
 """
 
+import hashlib
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
+import time
 import zipfile
 from pathlib import Path
 
+VERSION = "v1.05"
+OUTPUT_NAME = "CNC_LanTransfer"
 PROJECT_ROOT = Path(__file__).resolve().parent
+LOCAL_BUILD_ROOT = Path(tempfile.gettempdir()) / "CNC_LanTransfer_build"
+LOCAL_SETUP_DIR = PROJECT_ROOT.parent / "Setup" / "App" / "CNC_LanTransfer"
+GDRIVE_SETUP_DIR = Path(r"H:\My Drive\AI_Antigravity\Setup\App\CNC_LanTransfer")
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
 
 def kill_running_processes():
-    """Tự động đóng tiến trình CNC_LanTransfer nếu đang mở để tránh lỗi khóa tệp."""
     if sys.platform == "win32":
         try:
-            subprocess.run(["taskkill", "/F", "/IM", "CNC_LanTransfer.exe", "/T"], 
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            import time
-            time.sleep(1)
+            subprocess.run(
+                ["taskkill", "/F", "/IM", f"{OUTPUT_NAME}.exe", "/T"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            time.sleep(0.8)
         except Exception:
             pass
 
+
 def find_iscc():
-    """Tìm trình biên dịch Inno Setup ISCC.exe trên hệ thống."""
     candidates = [
         Path.home() / "AppData" / "Local" / "Programs" / "Inno Setup 6" / "ISCC.exe",
         Path(r"C:\Program Files (x86)\Inno Setup 6\ISCC.exe"),
@@ -44,75 +61,74 @@ def find_iscc():
         if p.exists():
             return p
     which_iscc = shutil.which("iscc")
-    if which_iscc:
-        return Path(which_iscc)
-    return None
+    return Path(which_iscc) if which_iscc else None
+
+
+def verify_pyinstaller_archive(exe_path: Path) -> bool:
+    from PyInstaller.archive.readers import CArchiveReader
+    reader = CArchiveReader(str(exe_path))
+    entries = len(reader.toc)
+    print(f"    [OK] CArchiveReader({exe_path.name}): {entries} entries, {exe_path.stat().st_size:,} bytes")
+    return entries > 0
+
+
+def copy_and_verify(src: Path, dst: Path):
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src, dst)
+    s_hash = sha256_file(src)
+    d_hash = sha256_file(dst)
+    if s_hash != d_hash:
+        raise RuntimeError(f"SHA-256 mismatch: {src} ({s_hash}) != {dst} ({d_hash})")
+    print(f"    [OK] Synced & SHA-256 verified -> {dst}")
+
 
 def build():
     print("=" * 65)
-    print("   BẮT ĐẦU ĐÓNG GÓI BẢN CUỐI PHẦN MỀM CNC LAN TRANSFER v1.02")
+    print(f"   ĐÓNG GÓI PHÁT HÀNH CNC LAN TRANSFER {VERSION}")
     print("=" * 65)
-    
-    # 0. Đảm bảo đóng các tiến trình cũ
+
     kill_running_processes()
 
-    # 1. Kiểm tra PyInstaller
-    try:
-        import PyInstaller
-    except ImportError:
-        print("[!] Đang tự động cài đặt PyInstaller...")
-        subprocess.check_call([sys.executable, "-m", "pip", "install", "pyinstaller"])
-
-    # 2. Biên dịch LncBridge.exe với /target:winexe
+    # 1. Biên dịch LncBridge.exe (x86 winexe)
     cs_file = PROJECT_ROOT / "lnc_engine" / "LncBridge.cs"
     exe_bridge = PROJECT_ROOT / "lnc_engine" / "LncBridge.exe"
     csc_compiler = Path(r"C:\Windows\Microsoft.NET\Framework\v4.0.30319\csc.exe")
     if csc_compiler.exists() and cs_file.exists():
-        print("\n[*] Biên dịch LncBridge.exe (C# 32-bit x86, target:winexe)...")
+        print("\n[*] Biên dịch LncBridge.exe (x86, /target:winexe)...")
         res_csc = subprocess.run([
             str(csc_compiler),
             "/target:winexe",
             "/platform:x86",
+            "/optimize+",
+            "/nologo",
             f"/out:{exe_bridge}",
-            str(cs_file)
+            str(cs_file),
         ])
-        if res_csc.returncode == 0:
-            print("    -> Biên dịch LncBridge.exe thành công!")
-        else:
-            print("    [!] Cảnh báo: Biên dịch LncBridge gặp mã lỗi", res_csc.returncode)
+        if res_csc.returncode != 0:
+            raise RuntimeError(f"Biên dịch LncBridge.exe lỗi mã {res_csc.returncode}")
+        print("    -> Biên dịch LncBridge.exe thành công!")
+
+    # 2. Build PyInstaller hoàn toàn trên ổ NTFS cục bộ (%TEMP%)
+    if LOCAL_BUILD_ROOT.exists():
+        shutil.rmtree(LOCAL_BUILD_ROOT, ignore_errors=True)
+    local_work = LOCAL_BUILD_ROOT / "work"
+    local_dist = LOCAL_BUILD_ROOT / "dist"
+    local_work.mkdir(parents=True, exist_ok=True)
+    local_dist.mkdir(parents=True, exist_ok=True)
 
     main_script = PROJECT_ROOT / "src" / "main.py"
-    output_name = "CNC_LanTransfer"
-    dist_dir = PROJECT_ROOT / "dist"
-    build_dir = PROJECT_ROOT / "build"
     icon_file = PROJECT_ROOT / "assets" / "app_icon.ico"
-    if not icon_file.exists():
-        icon_file = PROJECT_ROOT / "lnc_engine" / "Icon.ico"
     version_file = PROJECT_ROOT / "version_info.txt"
-
-    # 3. Chạy PyInstaller --onefile
-    print("\n[*] Đang đóng gói tệp thực thi CNC_LanTransfer.exe bằng PyInstaller...")
-    
-    # Tạm thời ẩn thư mục drafts để không làm phình dung lượng file exe
-    drafts_dir = PROJECT_ROOT / "assets" / "drafts"
-    temp_drafts = PROJECT_ROOT / ".drafts_temp"
-    has_drafts = drafts_dir.exists()
-    if has_drafts:
-        try:
-            if temp_drafts.exists():
-                shutil.rmtree(temp_drafts, ignore_errors=True)
-            shutil.move(str(drafts_dir), str(temp_drafts))
-        except Exception:
-            pass
 
     cmd = [
         sys.executable,
         "-m", "PyInstaller",
         "--noconsole",
         "--onefile",
-        f"--name={output_name}",
-        f"--distpath={dist_dir}",
-        f"--workpath={build_dir}",
+        f"--name={OUTPUT_NAME}",
+        f"--distpath={local_dist}",
+        f"--workpath={local_work}",
+        f"--specpath={LOCAL_BUILD_ROOT}",
         "--clean",
         f"--paths={PROJECT_ROOT}",
         f"--paths={PROJECT_ROOT / 'src'}",
@@ -129,101 +145,67 @@ def build():
         "--exclude-module=unittest",
         "--exclude-module=test",
     ]
-
     if icon_file.exists():
         cmd.append(f"--icon={icon_file}")
     if version_file.exists():
         cmd.append(f"--version-file={version_file}")
-
     cmd.append(str(main_script))
 
-    try:
-        res = subprocess.call(cmd)
-    finally:
-        # Khôi phục lại thư mục drafts sau khi PyInstaller hoàn tất
-        if has_drafts and temp_drafts.exists():
-            try:
-                if drafts_dir.exists():
-                    shutil.rmtree(drafts_dir, ignore_errors=True)
-                shutil.move(str(temp_drafts), str(drafts_dir))
-            except Exception:
-                pass
+    print(f"\n[*] Chạy PyInstaller trên NTFS cục bộ: {LOCAL_BUILD_ROOT}...")
+    if subprocess.call(cmd) != 0:
+        raise RuntimeError("PyInstaller build thất bại!")
 
-    if res != 0:
-        print(f"\n[X] Đóng gói PyInstaller thất bại với mã lỗi: {res}")
-        return False
+    local_exe = local_dist / f"{OUTPUT_NAME}.exe"
+    verify_pyinstaller_archive(local_exe)
 
-    exe_file = dist_dir / f"{output_name}.exe"
-    print(f"\n🎉 [1/3] ĐÓNG GÓI THÀNH CÔNG EXE:")
-    print(f"    Vị trí: {exe_file}")
-    print(f"    Dung lượng: {exe_file.stat().st_size:,} bytes")
+    # Copy về dist/ dự án
+    dist_dir = PROJECT_ROOT / "dist"
+    dist_dir.mkdir(parents=True, exist_ok=True)
+    dist_exe = dist_dir / f"{OUTPUT_NAME}.exe"
+    copy_and_verify(local_exe, dist_exe)
 
-    desktop_dir = Path.home() / "Desktop"
-    desktop_exe = desktop_dir / f"{output_name}.exe"
-    try:
-        shutil.copy2(exe_file, desktop_exe)
-        print(f"    -> Đã đồng bộ ra Desktop: {desktop_exe}")
-    except Exception as e:
-        print(f"    [!] Không thể copy ra Desktop: {e}")
-
-    # 4. Biên dịch Bộ Cài Đặt (Setup Installer) bằng Inno Setup
-    setup_archive_dir = PROJECT_ROOT.parent / "Setup" / "App" / "CNC_LanTransfer"
-    setup_archive_dir.mkdir(parents=True, exist_ok=True)
-    iscc_path = find_iscc()
-    setup_file_v = dist_dir / "CNC_LanTransfer_Setup_v1.02.exe"
+    # 3. Đóng gói Inno Setup trên NTFS cục bộ rồi copy về dist/ và Setup Archive
+    setup_name = f"{OUTPUT_NAME}_Setup_{VERSION}.exe"
+    local_setup = local_dist / setup_name
     iss_file = PROJECT_ROOT / "installer.iss"
+    iscc_path = find_iscc()
+    setup_built = False
 
     if iscc_path and iss_file.exists():
-        print(f"\n[*] Đang tạo Bộ Cài Đặt Windows (Setup Installer v1.02) với Inno Setup...")
-        cmd_iscc = [str(iscc_path), str(iss_file)]
-        res_iscc = subprocess.call(cmd_iscc)
-        if res_iscc == 0 and setup_file_v.exists():
-            print(f"\n🎉 [2/3] ĐÓNG GÓI BỘ CÀI ĐẶT THÀNH CÔNG:")
-            print(f"    Tệp cài đặt: {setup_file_v}")
-            print(f"    Dung lượng: {setup_file_v.stat().st_size:,} bytes")
-            desktop_setup_v = desktop_dir / "CNC_LanTransfer_Setup_v1.02.exe"
-            desktop_setup = desktop_dir / "CNC_LanTransfer_Setup.exe"
-            try:
-                shutil.copy2(setup_file_v, desktop_setup_v)
-                shutil.copy2(setup_file_v, desktop_setup)
-                shutil.copy2(setup_file_v, setup_archive_dir / setup_file_v.name)
-                print(f"    -> Đã đồng bộ Bộ Cài Đặt ra Desktop & Setup\\App: {setup_archive_dir / setup_file_v.name}")
-            except Exception as e:
-                print(f"    [!] Không thể copy Bộ Cài Đặt ra Desktop: {e}")
+        print(f"\n[*] Tạo bộ cài đặt {setup_name} bằng Inno Setup...")
+        res_iscc = subprocess.call([
+            str(iscc_path),
+            f"/O{local_dist}",
+            str(iss_file),
+        ])
+        if res_iscc == 0 and local_setup.exists():
+            copy_and_verify(local_setup, dist_dir / setup_name)
+            setup_built = True
         else:
-            print("    [!] Không thể biên dịch file cài đặt bằng Inno Setup.")
-    else:
-        print("\n[!] Bỏ qua bước Inno Setup (không tìm thấy ISCC.exe hoặc installer.iss).")
+            print(f"    [!] Inno Setup thất bại (code={res_iscc})")
 
-    # 5. Tạo gói Portable ZIP hoàn chỉnh
-    print(f"\n[*] Đang đóng gói Bản Nén Di Động (Portable ZIP v1.02)...")
-    portable_zip_dist_v = dist_dir / "CNC_LanTransfer_Portable_v1.02.zip"
-    portable_zip_dist = dist_dir / "CNC_LanTransfer_Portable.zip"
-    desktop_zip_v = desktop_dir / "CNC_LanTransfer_Portable_v1.02.zip"
-    desktop_zip = desktop_dir / "CNC_LanTransfer_Portable.zip"
-    
+    # 4. Đóng gói Portable ZIP trên NTFS cục bộ
+    portable_name = f"{OUTPUT_NAME}_Portable_{VERSION}.zip"
+    local_zip = local_dist / portable_name
     guide_text = (
         "========================================================\n"
-        "   PHẦN MỀM CNC LAN TRANSFER v1.02 - TRUYỀN TỆP CNC   \n"
+        f"   PHẦN MỀM CNC LAN TRANSFER {VERSION} - TRUYỀN TỆP CNC   \n"
         "========================================================\n\n"
-        "HƯỚNG DẪN SỬ DỤNG CHO MÁY TÍNH XƯỞNG:\n"
-        "1. Cách 1 (Khuyên dùng): Chạy tệp 'CNC_LanTransfer_Setup_v1.02.exe' để cài đặt tự động,\n"
-        "   phần mềm sẽ tự tạo Shortcut ngoài màn hình chính (Desktop) và trong Start Menu.\n"
-        "2. Cách 2 (Dùng ngay): Giải nén thư mục này hoặc chạy trực tiếp tệp 'CNC_LanTransfer.exe'.\n"
-        "3. Phần mềm KHÔNG CẦN CÀI ĐẶT thêm Python hay bất kỳ driver nào khác.\n"
-        "4. Đảm bảo máy tính và máy CNC cùng cắm chung dây mạng LAN (hoặc Switch mạng xưởng).\n"
-        "5. Địa chỉ IP mặc định đã thiết lập sẵn là: 192.168.1.145 (hoặc chọn máy trong danh sách).\n"
-        "6. Bấm 'Kết Nối Máy CNC' để tự động nạp danh sách tệp từ máy CNC.\n"
-        "7. Chọn tệp/thư mục bên máy tính và bấm 'Nạp CNC' để truyền tệp sang máy.\n"
-        "8. Chọn tệp/thư mục bên máy CNC và bấm 'Tải về' để sao chép về máy tính.\n"
-        "9. Tự động ghi nhớ thư mục làm việc lần cuối sử dụng trên PC (không cố định).\n"
+        "CẬP NHẬT MỚI:\n"
+        "- Giao diện bo tròn đồng bộ tông màu Đen–Đỏ ZoneLock.\n"
+        "- Không tự động rút gọn tên thư mục (tự fallback FTP 2100/21 khi > 21 ký tự).\n"
+        "- Kéo giãn linh động khung PC+CNC / Xem trước đường dao, nhớ kích thước cửa sổ.\n"
+        "- Giữ logo tác giả CLV (tách nền tối).\n\n"
+        "HƯỚNG DẪN SỬ DỤNG:\n"
+        f"1. Khuyên dùng: Chạy '{setup_name}' để cài đặt tự động.\n"
+        f"2. Dùng ngay: Giải nén và chạy '{OUTPUT_NAME}.exe'.\n"
     )
-    
-    with zipfile.ZipFile(portable_zip_dist_v, "w", zipfile.ZIP_DEFLATED) as zf:
-        zf.write(exe_file, arcname=f"{output_name}.exe")
+    print(f"\n[*] Đóng gói {portable_name}...")
+    with zipfile.ZipFile(local_zip, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.write(local_exe, arcname=f"{OUTPUT_NAME}.exe")
         zf.writestr("Huong_Dan_Su_Dung.txt", guide_text.encode("utf-8"))
         for f in (PROJECT_ROOT / "lnc_engine").iterdir():
-            if f.is_file() and not f.name.endswith(".cs") and not f.name.endswith(".pdb"):
+            if f.is_file() and not f.name.endswith((".cs", ".pdb")):
                 zf.write(f, arcname=f"lnc_engine/{f.name}")
         for f in (PROJECT_ROOT / "config").iterdir():
             if f.is_file():
@@ -232,54 +214,61 @@ def build():
             if f.is_file():
                 zf.write(f, arcname=f"assets/{f.name}")
 
-    try:
-        shutil.copy2(portable_zip_dist_v, portable_zip_dist)
-        shutil.copy2(portable_zip_dist_v, desktop_zip_v)
-        shutil.copy2(portable_zip_dist_v, desktop_zip)
-        shutil.copy2(portable_zip_dist_v, setup_archive_dir / portable_zip_dist_v.name)
-    except Exception:
-        pass
+    # Xác thực exe giải nén từ ZIP
+    extract_dir = LOCAL_BUILD_ROOT / "zip_verify"
+    extract_dir.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(local_zip, "r") as zf:
+        zf.extract(f"{OUTPUT_NAME}.exe", path=extract_dir)
+    verify_pyinstaller_archive(extract_dir / f"{OUTPUT_NAME}.exe")
+    copy_and_verify(local_zip, dist_dir / portable_name)
 
+    # 5. Đồng bộ Desktop & Setup\App\CNC_LanTransfer (và dọn bản cũ)
+    desktop_dir = Path.home() / "Desktop"
+    copy_and_verify(local_exe, desktop_dir / f"{OUTPUT_NAME}.exe")
+    if setup_built:
+        copy_and_verify(local_setup, desktop_dir / setup_name)
+    copy_and_verify(local_zip, desktop_dir / portable_name)
+
+    for setup_dir in (LOCAL_SETUP_DIR, GDRIVE_SETUP_DIR):
+        if setup_dir.parent.parent.exists():
+            print(f"\n[*] Đồng bộ bản phát hành vào: {setup_dir}...")
+            setup_dir.mkdir(parents=True, exist_ok=True)
+            if setup_built:
+                copy_and_verify(local_setup, setup_dir / setup_name)
+            copy_and_verify(local_zip, setup_dir / portable_name)
+            # Dọn sạch các bản Setup / Portable cũ hơn
+            for old_f in setup_dir.iterdir():
+                if old_f.is_file() and old_f.name not in (setup_name, portable_name):
+                    if old_f.name.startswith(f"{OUTPUT_NAME}_"):
+                        old_f.unlink()
+                        print(f"    [CLEAN] Đã xóa bản cũ: {old_f}")
+
+    # Cập nhật bản đã cài đặt cục bộ nếu có
     installed_exe = Path(r"C:\Users\Admin\AppData\Local\Programs\CNC LAN Transfer\CNC_LanTransfer.exe")
     if installed_exe.parent.exists():
         try:
-            shutil.copy2(exe_file, installed_exe)
-            installed_bridge = installed_exe.parent / "lnc_engine" / "LncBridge.exe"
-            if exe_bridge.exists() and installed_bridge.parent.exists():
-                shutil.copy2(exe_bridge, installed_bridge)
-            print(f"    -> Đã cập nhật bản cài đặt hệ thống: {installed_exe}")
+            copy_and_verify(local_exe, installed_exe)
+            inst_bridge = installed_exe.parent / "lnc_engine" / "LncBridge.exe"
+            if exe_bridge.exists() and inst_bridge.parent.exists():
+                copy_and_verify(exe_bridge, inst_bridge)
         except Exception as e:
-            print(f"    [!] Không thể copy vào bản cài đặt: {e}")
+            print(f"    [!] Không thể cập nhật bản đã cài: {e}")
 
-    print(f"\n🎉 [3/3] ĐÃ TẠO GÓI PORTABLE ZIP THÀNH CÔNG:")
-    print(f"    Vị trí: {portable_zip_dist_v}")
-    print(f"    Dung lượng: {portable_zip_dist_v.stat().st_size:,} bytes")
-    print(f"    -> Đã đồng bộ ra Desktop: {desktop_zip_v}")
-
-    # 6. Dọn dẹp các tệp build tạm thời để tối ưu dung lượng ổ đĩa
-    if build_dir.exists():
-        try:
-            shutil.rmtree(build_dir, ignore_errors=True)
-            print(f"\n[*] Đã dọn dẹp thư mục đệm build/ tạm thời ({build_dir.name}).")
-        except Exception:
-            pass
-
-    # Xóa bản không gắn version cũ trong dist nếu có để đồng bộ v1.02
-    for old_file in [dist_dir / "CNC_LanTransfer_Setup.exe", dist_dir / "CNC_LanTransfer_Portable.zip"]:
-        if old_file.exists():
-            try:
-                old_file.unlink()
-            except Exception:
-                pass
+    # Dọn dẹp thư mục build tạm trên NTFS cục bộ
+    shutil.rmtree(LOCAL_BUILD_ROOT, ignore_errors=True)
 
     print("\n" + "=" * 65)
-    print("   HOÀN THÀNH TOÀN BỘ CÔNG TÁC ĐÓNG GÓI BẢN CUỐI v1.02!")
+    print(f"   HOÀN TẤT ĐÓNG GÓI CNC LAN TRANSFER {VERSION}!")
     print("=" * 65)
-    print(f"1. Bộ cài đặt (Installer) : {desktop_dir / 'CNC_LanTransfer_Setup_v1.02.exe'}")
-    print(f"2. File chạy trực tiếp    : {desktop_dir / 'CNC_LanTransfer.exe'}")
-    print(f"3. Bản nén gửi xưởng      : {desktop_dir / 'CNC_LanTransfer_Portable_v1.02.zip'}")
+    print(f"  EXE        : {dist_exe}")
+    if setup_built:
+        print(f"  Installer  : {dist_dir / setup_name}")
+    print(f"  Portable   : {dist_dir / portable_name}")
+    if GDRIVE_SETUP_DIR.exists():
+        print(f"  Setup Dir  : {GDRIVE_SETUP_DIR}")
     print("=" * 65)
     return True
+
 
 if __name__ == "__main__":
     build()

@@ -1,0 +1,5 @@
+[tool.pyrefly]
+search-path = [".", "src"]
+fallback-python-interpreter-name = "python"
+project-includes = ["src/**/*.py", "tests/**/*.py"]
+ignore-missing-imports = ["PIL.*", "smbclient.*", "smbprotocol.*"]

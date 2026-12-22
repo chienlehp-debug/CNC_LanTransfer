@@ -88,8 +88,38 @@ class LNCClient:
         return res
 
     @classmethod
+    def folder_exceeds_lnc_limit(cls, local_folder_path, parent_folder="ncfiles_0"):
+        """Kiểm tra thư mục hoặc thư mục con có vượt giới hạn 31 byte ASCII của scif_dll.dll hay không."""
+        src = Path(local_folder_path)
+        clean_parent = str(parent_folder or "ncfiles_0").replace("\\", "/").strip("/")
+        if not clean_parent or clean_parent == "ncfiles_0":
+            base_parent = "ncfiles_0"
+        elif clean_parent.startswith("ncfiles_0/"):
+            base_parent = clean_parent
+        else:
+            base_parent = f"ncfiles_0/{clean_parent}"
+
+        root_remote = f"{base_parent}/{src.name}"
+        if not src.name.isascii():
+            return True, f"Tên thư mục '{src.name}' chứa ký tự có dấu/non-ASCII"
+        if len(root_remote.encode("utf-8")) > cls.MAX_NAME_BYTES:
+            return True, f"Đường dẫn '{root_remote}' ({len(root_remote.encode('utf-8'))} byte) vượt giới hạn 31 byte của LNC scif_dll.dll"
+
+        if src.exists() and src.is_dir():
+            for sub in src.rglob("*"):
+                if not sub.is_dir():
+                    continue
+                rel_dir = str(sub.relative_to(src)).replace("\\", "/")
+                full_remote = f"{root_remote}/{rel_dir}"
+                if not rel_dir.isascii():
+                    return True, f"Thư mục con '{rel_dir}' chứa ký tự có dấu/non-ASCII"
+                if len(full_remote.encode("utf-8")) > cls.MAX_NAME_BYTES:
+                    return True, f"Thư mục con '{full_remote}' ({len(full_remote.encode('utf-8'))} byte) vượt giới hạn 31 byte của LNC scif_dll.dll"
+        return False, ""
+
+    @classmethod
     def normalize_folder_name(cls, folder_name, max_len=21):
-        """Rút gọn tên thư mục khớp với chuẩn tối đa <= 21 ký tự (trong ncfiles_0) của LncBridge."""
+        """[Tương thích ngược] Tính tên rút gọn <= 21 ký tự; luồng nạp chính KHÔNG tự động rút gọn thư mục."""
         clean = cls.to_ascii_safe(folder_name).strip(".")
         if not clean:
             return "DIR"
@@ -709,12 +739,12 @@ class LNCClient:
         if ok and failed == 0 and uploaded == tot:
             remote_used = res.get("remote_folder", remote_dest_dir).replace("ncfiles_0/", "")
             renamed_cnt = res.get("renamed_count", 0)
-            note = ""
-            if remote_used != src_folder.name or renamed_cnt > 0:
-                note = f" [Đích CNC: '/{remote_used}', tự rút gọn {renamed_cnt} tên >31 ký tự]"
+            note = f" [Đích CNC: '/{remote_used}', đổi tên {renamed_cnt} tệp >31 ký tự]" if renamed_cnt > 0 else ""
             return True, f"Đã nạp thành công toàn bộ thư mục '{src_folder.name}' ({uploaded}/{tot} tệp, {bytes_sent:,} B) sang máy CNC!{note}"
         else:
             err = res.get("error", "Lỗi không xác định khi truyền thư mục")
+            if res.get("code") == "PATH_TOO_LONG":
+                return False, f"PATH_TOO_LONG: {err}"
             if uploaded > 0 and failed > 0:
                 return False, f"Thư mục '{src_folder.name}' chưa gửi hết ({uploaded}/{tot} tệp, {failed} tệp lỗi): {err}"
             return False, f"Không thể nạp thư mục '{src_folder.name}': {err}"

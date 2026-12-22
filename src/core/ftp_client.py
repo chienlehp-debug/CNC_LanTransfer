@@ -167,7 +167,7 @@ class FTPClient:
                         ftp.mkd(part)
                         ftp.cwd(part)
                     except Exception as e:
-                        print(f"[FTP] Không thể tạo thư mục {current}: {e}")
+                        raise RuntimeError(f"Không thể tạo thư mục '{current}' trên máy CNC qua FTP: {e}")
 
     # --------------------------------------------------------------------------
     # DUYỆT TỆP TRÊN CNC (CỰC KỲ MẠNH MẼ, TƯƠNG THÍCH MỌI DÒNG MÁY CNC)

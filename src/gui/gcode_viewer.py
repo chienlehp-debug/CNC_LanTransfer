@@ -9,9 +9,12 @@ G-Code Toolpath Viewer: Xem trước đường dao cắt máy CNC gỗ công ngh
 
 import math
 import re
+from typing import Any
 import tkinter as tk
 from tkinter import ttk
 from pathlib import Path
+
+from . import theme as T
 
 
 class GCodeParser:
@@ -200,14 +203,18 @@ class GCodeParser:
         return pts
 
 
-class GCodePreviewFrame(tk.LabelFrame):
-    """Khung giao diện xem trước đường dao G-Code tương tác cao."""
+class GCodePreviewFrame(T.RoundedPanel):
+    """Khung giao diện xem trước đường dao G-Code bo tròn, tương tác cao."""
 
     def __init__(self, master, **kwargs):
-        kwargs.setdefault("text", " 👁 Xem Trước Đường Cắt Dao (G-Code Preview) ")
-        kwargs.setdefault("font", ("Segoe UI", 10, "bold"))
-        kwargs.setdefault("padx", 6)
-        kwargs.setdefault("pady", 4)
+        kwargs.setdefault("text", "Xem Trước Đường Dao (2D)")
+        kwargs.setdefault("title_font", T.FONT_TITLE)
+        kwargs.setdefault("bg", T.SURFACE)
+        kwargs.setdefault("border", T.BORDER)
+        kwargs.setdefault("radius", 10)
+        kwargs.setdefault("padx", 10)
+        kwargs.setdefault("pady", 8)
+        kwargs.setdefault("accent_dot", True)
         super().__init__(master, **kwargs)
 
         self.parsed_data = None
@@ -220,6 +227,7 @@ class GCodePreviewFrame(tk.LabelFrame):
         self.offset_x = 0.0
         self.offset_y = 0.0
         self.drag_start = None
+        self._resize_job = None
 
         self._cw_half = 150.0
         self._ch_half = 100.0
@@ -232,90 +240,74 @@ class GCodePreviewFrame(tk.LabelFrame):
 
     def _build_ui(self):
         # 1. Thanh thông số & Nút điều khiển nhanh
-        top_bar = tk.Frame(self)
-        top_bar.pack(fill="x", pady=(0, 4))
+        top_bar = tk.Frame(self.body, bg=T.SURFACE)
+        top_bar.pack(fill="x", pady=(0, 6))
 
         self.lbl_info = tk.Label(
             top_bar,
             text="Chưa chọn tệp NC nào.",
-            font=("Segoe UI", 9, "bold"),
-            fg="#0056b3",
+            font=T.FONT_SM_BOLD,
+            bg=T.SURFACE,
+            fg=T.TEAL_TEXT,
             anchor="w"
         )
         self.lbl_info.pack(side="left", fill="x", expand=True)
 
+        btn_kw: dict[str, Any] = T.button_preset("secondary")
+
         # Nút Fit View
-        self.btn_fit = tk.Button(
-            top_bar,
-            text="⛶ Vừa khung",
-            font=("Segoe UI", 8, "bold"),
-            padx=6,
-            pady=1,
-            relief="groove",
-            cursor="hand2",
-            command=self.reset_view
+        self.btn_fit = T.RoundedButton(
+            top_bar, text="Vừa", font=T.FONT_SM_BOLD, padx=8, pady=3, radius=6,
+            command=self.reset_view, **btn_kw
         )
-        self.btn_fit.pack(side="right", padx=2)
+        self.btn_fit.pack(side="right", padx=(2, 0))
 
         # Nút Zoom In / Zoom Out
-        self.btn_zin = tk.Button(
-            top_bar,
-            text="➕",
-            font=("Segoe UI", 8, "bold"),
-            width=2,
-            relief="groove",
-            cursor="hand2",
-            command=lambda: self._zoom(1.25)
+        self.btn_zin = T.RoundedButton(
+            top_bar, text="+", font=T.FONT_SM_BOLD, width=26, height=24, radius=6,
+            command=lambda: self._zoom(1.25), **btn_kw
         )
-        self.btn_zin.pack(side="right", padx=1)
+        self.btn_zin.pack(side="right", padx=2)
 
-        self.btn_zout = tk.Button(
-            top_bar,
-            text="➖",
-            font=("Segoe UI", 8, "bold"),
-            width=2,
-            relief="groove",
-            cursor="hand2",
-            command=lambda: self._zoom(0.8)
+        self.btn_zout = T.RoundedButton(
+            top_bar, text="−", font=T.FONT_SM_BOLD, width=26, height=24, radius=6,
+            command=lambda: self._zoom(0.8), **btn_kw
         )
-        self.btn_zout.pack(side="right", padx=1)
+        self.btn_zout.pack(side="right", padx=2)
 
         # Nút Xoay góc nhìn 90°
-        self.btn_rotate = tk.Button(
-            top_bar,
-            text=f"🔄 Xoay {self.rotation_angle}°",
-            font=("Segoe UI", 8, "bold"),
-            padx=5,
-            pady=1,
-            relief="groove",
-            cursor="hand2",
-            command=self.rotate_90
+        self.btn_rotate = T.RoundedButton(
+            top_bar, text=f"Xoay {self.rotation_angle}°", font=T.FONT_SM_BOLD, padx=8, pady=3, radius=6,
+            command=self.rotate_90, **btn_kw
         )
         self.btn_rotate.pack(side="right", padx=2)
 
         # Checkbox ẩn/hiện đường G0
         self.chk_rapids = ttk.Checkbutton(
             top_bar,
-            text="Hiện dao nhanh (G0)",
+            text="G0",
             variable=self.show_rapids,
             command=self.redraw
         )
-        self.chk_rapids.pack(side="right", padx=6)
+        self.chk_rapids.pack(side="right", padx=5)
 
-        # 2. Khung vẽ Canvas mô phỏng CAD
-        canvas_container = tk.Frame(self, bg="#181a20", bd=1, relief="sunken")
+        # 2. Khung vẽ Canvas mô phỏng CAD (bo tròn ngoài)
+        canvas_container = T.RoundedPanel(
+            self.body, bg=T.CANVAS_BG, outer_bg=T.SURFACE, border=T.BORDER, radius=8, padx=4, pady=4
+        )
         canvas_container.pack(fill="both", expand=True)
 
         self.canvas = tk.Canvas(
-            canvas_container,
-            bg="#181a20",
+            canvas_container.body,
+            bg=T.CANVAS_BG,
             highlightthickness=0,
+            bd=0,
             cursor="crosshair"
         )
         self.canvas.pack(fill="both", expand=True)
 
         # Gắn sự kiện chuột tương tác
-        self.canvas.bind("<Configure>", lambda e: self._on_resize())
+        self.canvas.bind("<Configure>", self._on_resize)
         self.canvas.bind("<ButtonPress-1>", self._on_drag_start)
         self.canvas.bind("<B1-Motion>", self._on_drag)
         self.canvas.bind("<ButtonRelease-1>", self._on_drag_end)
@@ -323,23 +315,25 @@ class GCodePreviewFrame(tk.LabelFrame):
         self.canvas.bind("<Double-Button-1>", lambda e: self.reset_view())
 
         # 3. Thanh chân trang hiển thị chi tiết kích thước & thông số gia công
-        self.status_bar = tk.Frame(self)
-        self.status_bar.pack(fill="x", pady=(4, 0))
+        self.status_bar = tk.Frame(self.body, bg=T.SURFACE)
+        self.status_bar.pack(fill="x", pady=(6, 0))
 
         self.lbl_dims = tk.Label(
             self.status_bar,
-            text="Kích thước: 0 x 0 mm  |  Độ sâu Z: 0.0 mm  |  Độ dài cắt: 0.0 m",
-            font=("Consolas", 8),
-            fg="#555555",
+            text="Kích thước: 0 x 0 mm  |  Z: 0.0 mm  |  Dài cắt: 0.0 m",
+            font=T.FONT_MONO_SM,
+            bg=T.SURFACE,
+            fg=T.TEXT_MUTED,
             anchor="w"
         )
         self.lbl_dims.pack(side="left")
 
         self.lbl_hint = tk.Label(
             self.status_bar,
-            text="💡 Cuộn chuột: Phóng to/Thu nhỏ  |  Kéo chuột: Di chuyển  |  Nhấp đúp: Vừa khung",
+            text="Cuộn: Zoom | Kéo: Pan | Đúp: Vừa",
             font=("Segoe UI", 8, "italic"),
-            fg="#888888",
+            bg=T.SURFACE,
+            fg=T.TEXT_DIM,
             anchor="e"
         )
         self.lbl_hint.pack(side="right")
@@ -350,7 +344,7 @@ class GCodePreviewFrame(tk.LabelFrame):
     def rotate_90(self):
         """Xoay góc nhìn thêm 90 độ (theo chu kỳ 0° -> 90° -> 180° -> 270° -> 0°)."""
         self.rotation_angle = (self.rotation_angle + 90) % 360
-        self.btn_rotate.config(text=f"🔄 Xoay {self.rotation_angle}°")
+        self.btn_rotate.config(text=f"Xoay {self.rotation_angle}°")
         if self.parsed_data:
             self._update_geometry_cache()
             self._update_dim_labels()
@@ -425,8 +419,8 @@ class GCodePreviewFrame(tk.LabelFrame):
 
         total_lines = data["total_lines"]
         self.lbl_info.config(
-            text=f"📄 {data['file_name']}  ({data['file_size']:,} bytes, {total_lines:,} dòng lệnh)",
-            fg="#0066cc"
+            text=f"{data['file_name']}  ({data['file_size']:,} B, {total_lines:,} dòng)",
+            fg=T.TEAL_TEXT
         )
         self._update_dim_labels()
         self.reset_view()
@@ -434,16 +428,16 @@ class GCodePreviewFrame(tk.LabelFrame):
     def clear(self, message="Chưa chọn tệp NC nào."):
         """Xóa canvas và hiển thị thông điệp chờ."""
         self.parsed_data = None
-        self.lbl_info.config(text=message, fg="#666666")
-        self.lbl_dims.config(text="Kích thước: 0 x 0 mm  |  Độ sâu Z: 0.0 mm  |  Độ dài cắt: 0.0 m")
+        self.lbl_info.config(text=message, fg=T.TEXT_MUTED)
+        self.lbl_dims.config(text="Kích thước: 0 x 0 mm  |  Z: 0.0 mm  |  Dài cắt: 0.0 m")
         self.canvas.delete("all")
         w = self.canvas.winfo_width() or 300
         h = self.canvas.winfo_height() or 200
         self.canvas.create_text(
             w / 2, h / 2,
             text=message,
-            fill="#555a68",
-            font=("Segoe UI", 10, "italic"),
+            fill=T.TEXT_DIM,
+            font=("Segoe UI", 9, "italic"),
             tags="placeholder"
         )
 
@@ -504,8 +498,8 @@ class GCodePreviewFrame(tk.LabelFrame):
 
         self.canvas.create_polygon(
             [c1[0], c1[1], c2[0], c2[1], c3[0], c3[1], c4[0], c4[1]],
-            fill="#1e222b",
-            outline="#353b49",
+            fill=T.SURFACE_2,
+            outline=T.BORDER,
             dash=(4, 4),
             width=1,
             tags="bbox"
@@ -527,19 +521,19 @@ class GCodePreviewFrame(tk.LabelFrame):
             ax_x, ay_x = 32, 0
             ax_y, ay_y = 0, -32
 
-        # Trục X (Đỏ) và Trục Y (Xanh lá)
-        self.canvas.create_line(ox, oy, ox + ax_x, oy + ay_x, fill="#ff4d4f", width=2, arrow=tk.LAST, tags="axis")
+        # Trục X (Đỏ dịu) và Trục Y (Xanh lá dịu)
+        self.canvas.create_line(ox, oy, ox + ax_x, oy + ay_x, fill=T.ERROR_TEXT, width=2, arrow=tk.LAST, tags="axis")
         lx = ox + ax_x + (8 if ax_x > 0 else (-8 if ax_x < 0 else 0))
         ly = oy + ay_x + (8 if ay_x > 0 else (-8 if ay_x < 0 else 0))
-        self.canvas.create_text(lx, ly, text="X", fill="#ff4d4f", font=("Consolas", 8, "bold"), tags="axis")
+        self.canvas.create_text(lx, ly, text="X", fill=T.ERROR_TEXT, font=("Consolas", 8, "bold"), tags="axis")
 
-        self.canvas.create_line(ox, oy, ox + ax_y, oy + ay_y, fill="#52c41a", width=2, arrow=tk.LAST, tags="axis")
+        self.canvas.create_line(ox, oy, ox + ax_y, oy + ay_y, fill=T.GREEN_TEXT, width=2, arrow=tk.LAST, tags="axis")
         ly_x = ox + ax_y + (8 if ax_y > 0 else (-8 if ax_y < 0 else 0))
         ly_y = oy + ay_y + (8 if ay_y > 0 else (-8 if ay_y < 0 else 0))
-        self.canvas.create_text(ly_x, ly_y, text="Y", fill="#52c41a", font=("Consolas", 8, "bold"), tags="axis")
+        self.canvas.create_text(ly_x, ly_y, text="Y", fill=T.GREEN_TEXT, font=("Consolas", 8, "bold"), tags="axis")
 
-        self.canvas.create_oval(ox - 3, oy - 3, ox + 3, oy + 3, fill="#ffffff", outline="#000000", tags="axis")
-        self.canvas.create_text(ox + 10, oy + 10, text="0,0", fill="#888888", font=("Consolas", 8), tags="axis")
+        self.canvas.create_oval(ox - 3, oy - 3, ox + 3, oy + 3, fill=T.TEXT, outline=T.BG, tags="axis")
+        self.canvas.create_text(ox + 10, oy + 10, text="0,0", fill=T.TEXT_DIM, font=("Consolas", 8), tags="axis")
 
         # 3. Vẽ đường chạy dao nhanh G00 (Rapid Travel) - Nét đứt màu cam nhạt
         if self.show_rapids.get():
@@ -552,7 +546,7 @@ class GCodePreviewFrame(tk.LabelFrame):
                     coords.extend((px, py))
                 self.canvas.create_line(
                     coords,
-                    fill="#ff9800",
+                    fill=T.RAPID_COLOR,
                     dash=(3, 3),
                     width=1,
                     tags="rapid"
@@ -568,7 +562,7 @@ class GCodePreviewFrame(tk.LabelFrame):
                 coords.extend((px, py))
             self.canvas.create_line(
                 coords,
-                fill="#00e5ff",
+                fill=T.TEAL_TEXT,
                 width=1.5,
                 capstyle=tk.ROUND,
                 joinstyle=tk.ROUND,
@@ -580,8 +574,8 @@ class GCodePreviewFrame(tk.LabelFrame):
             dpx, dpy = self._to_pixel(dp[0], dp[1])
             self.canvas.create_oval(
                 dpx - 2.5, dpy - 2.5, dpx + 2.5, dpy + 2.5,
-                fill="#ffeb3b",
-                outline="#ff5722",
+                fill=T.DRILL_FILL,
+                outline=T.RED,
                 tags="drill"
             )
 
@@ -596,15 +590,17 @@ class GCodePreviewFrame(tk.LabelFrame):
         self.redraw()
 
     def _on_mousewheel(self, event):
-        """Phóng to / thu nhỏ tại đúng vị trí trỏ chuột."""
+        """Phóng to / thu nhỏ tại đúng vị trí trỏ chuột (tính chuẩn tương đối theo tâm Canvas)."""
         if not self.parsed_data:
             return
         factor = 1.15 if event.delta > 0 else (1.0 / 1.15)
+        cw_half = getattr(self, "_cw_half", self.canvas.winfo_width() / 2.0)
+        ch_half = getattr(self, "_ch_half", self.canvas.winfo_height() / 2.0)
 
-        mx, my = event.x, event.y
-        # Giữ tâm phóng to tại trỏ chuột
-        self.offset_x = mx - factor * (mx - self.offset_x)
-        self.offset_y = my - factor * (my - self.offset_y)
+        rel_x = event.x - cw_half
+        rel_y = event.y - ch_half
+        self.offset_x = rel_x - factor * (rel_x - self.offset_x)
+        self.offset_y = rel_y - factor * (rel_y - self.offset_y)
         self.scale *= factor
         self.redraw()
 
@@ -623,7 +619,17 @@ class GCodePreviewFrame(tk.LabelFrame):
     def _on_drag_end(self, event):
         self.drag_start = None
 
-    def _on_resize(self):
+    def _on_resize(self, event=None):
+        """Debounce sự kiện đổi kích thước cửa sổ để tránh vẽ lại liên tục gây giật lag."""
+        if self._resize_job is not None:
+            try:
+                self.after_cancel(self._resize_job)
+            except Exception:
+                pass
+        self._resize_job = self.after(80, self._apply_resize)
+
+    def _apply_resize(self):
+        self._resize_job = None
         if self.parsed_data:
             self.reset_view()
         else:

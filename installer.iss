@@ -1,9 +1,9 @@
 ; Inno Setup Script cho CNC LAN Transfer
 ; Tác giả: CLV Design
-; Phiên bản: 1.0.0
+; Phiên bản: 1.05
 
 #define MyAppName "CNC LAN Transfer"
-#define MyAppVersion "1.02"
+#define MyAppVersion "1.05"
 #define MyAppPublisher "CLV Design"
 #define MyAppExeName "CNC_LanTransfer.exe"
 
@@ -16,7 +16,7 @@ DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 AllowNoIcons=yes
 OutputDir=dist
-OutputBaseFilename=CNC_LanTransfer_Setup_v1.02
+OutputBaseFilename=CNC_LanTransfer_Setup_v1.05
 SetupIconFile=assets\app_icon.ico
 WizardImageFile=assets\wizard_banner.bmp
 WizardSmallImageFile=assets\wizard_small.bmp
@@ -40,7 +40,6 @@ Source: "dist\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "lnc_engine\*"; DestDir: "{app}\lnc_engine"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "*.cs,*.pdb"
 Source: "config\*"; DestDir: "{app}\config"; Flags: ignoreversion recursesubdirs createallsubdirs uninsneveruninstall
 Source: "assets\*"; DestDir: "{app}\assets"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "drafts,drafts\*,*_old.*"
-Source: "assets\*"; DestDir: "{app}\assets"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\assets\app_icon.ico"
