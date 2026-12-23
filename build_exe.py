@@ -20,7 +20,7 @@ import time
 import zipfile
 from pathlib import Path
 
-VERSION = "v1.06"
+VERSION = "v1.07"
 OUTPUT_NAME = "CNC_LanTransfer"
 PROJECT_ROOT = Path(__file__).resolve().parent
 LOCAL_BUILD_ROOT = Path(tempfile.gettempdir()) / "CNC_LanTransfer_build"

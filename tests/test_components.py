@@ -109,12 +109,65 @@ def test_lnc_name_normalization():
     print(f"   [OK] LNC name normalization: _A='{f_a}', folder='{d_long}', VN='{f_vn}'")
 
 
+def test_network_helpers_and_diagnostics():
+    print("-> Test LNC IPv4, scan classification & endpoint diagnostics...")
+    from unittest.mock import patch
+
+    assert LNCClient.is_valid_ipv4("192.168.1.100")
+    assert not LNCClient.is_valid_ipv4("192.168.1.999")
+    assert not LNCClient.is_valid_ipv4("192.168.1")
+    assert not LNCClient.is_valid_ipv4("abc.def.ghi.jkl")
+
+    # 5555 must beat 445; 2100 must map to ftp:2100 even when 445 is also open
+    c_lnc = LNCClient._classify_scan_ports("192.168.1.100", [445, 5555])
+    assert c_lnc["protocol"] == "lnc" and c_lnc["port"] == 5555 and c_lnc["priority"] == 0
+    c_ftp2100 = LNCClient._classify_scan_ports("192.168.1.145", [445, 2100])
+    assert c_ftp2100["protocol"] == "ftp" and c_ftp2100["port"] == 2100 and c_ftp2100["priority"] == 1
+    c_gw_smb = LNCClient._classify_scan_ports("192.168.1.1", [445])
+    assert "Router" in c_gw_smb["type"] and c_gw_smb["priority"] > c_ftp2100["priority"]
+
+    # Diagnose: invalid IP
+    ok, lvl, msg = LNCClient.diagnose_endpoint("192.168.1.300", 5555)
+    assert not ok and lvl == "error"
+
+    # Diagnose: ICMP blocked but TCP port open -> must still succeed!
+    with patch.object(LNCClient, "get_local_ips", return_value=["192.168.1.10"]), \
+         patch.object(LNCClient, "ping_host", return_value=False), \
+         patch.object(LNCClient, "_is_tcp_port_open", side_effect=lambda ip, p, timeout=1.0: p == 5555):
+        ok, lvl, msg = LNCClient.diagnose_endpoint("192.168.1.100", 5555)
+        assert ok and lvl == "ok" and "Ping bị chặn" in msg
+
+    # Diagnose: target port 5555 closed, alt port 2100 open
+    with patch.object(LNCClient, "get_local_ips", return_value=["192.168.1.10"]), \
+         patch.object(LNCClient, "ping_host", return_value=True), \
+         patch.object(LNCClient, "_is_tcp_port_open", side_effect=lambda ip, p, timeout=1.0: p == 2100):
+        ok, lvl, msg = LNCClient.diagnose_endpoint("192.168.1.100", 5555)
+        assert not ok and lvl == "warn" and "2100" in msg
+
+    # Diagnose: .1 router ping-only warning
+    with patch.object(LNCClient, "get_local_ips", return_value=["192.168.1.10"]), \
+         patch.object(LNCClient, "ping_host", return_value=True), \
+         patch.object(LNCClient, "_is_tcp_port_open", return_value=False):
+        ok, lvl, msg = LNCClient.diagnose_endpoint("192.168.1.1", 5555)
+        assert not ok and lvl == "warn" and "Router" in msg
+
+    # Diagnose: subnet mismatch clearly reported when unreachable
+    with patch.object(LNCClient, "get_local_ips", return_value=["192.168.100.15"]), \
+         patch.object(LNCClient, "ping_host", return_value=False), \
+         patch.object(LNCClient, "_is_tcp_port_open", return_value=False):
+        ok, lvl, msg = LNCClient.diagnose_endpoint("192.168.1.100", 5555)
+        assert not ok and lvl == "error" and "LỆCH DẢI MẠNG" in msg and "192.168.100.15" in msg
+
+    print("   [OK] Network helpers & diagnostics passed!")
+
+
 if __name__ == "__main__":
     test_config()
     test_smb_unc()
     test_engine_init()
     test_lnc_bridge_presence()
     test_lnc_name_normalization()
+    test_network_helpers_and_diagnostics()
     
     import tempfile
     with tempfile.TemporaryDirectory() as td:

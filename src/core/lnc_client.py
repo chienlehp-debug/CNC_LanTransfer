@@ -513,14 +513,43 @@ class LNCClient:
             return False
 
     @staticmethod
+    def is_valid_ipv4(ip):
+        """Kiểm tra chuỗi có phải địa chỉ IPv4 hợp lệ (4 cụm 0..255) hay không."""
+        parts = str(ip).strip().split(".")
+        if len(parts) != 4:
+            return False
+        for p in parts:
+            if not p.isdigit():
+                return False
+            val = int(p)
+            if val < 0 or val > 255:
+                return False
+        return True
+
+    @staticmethod
     def get_local_ips():
-        """Lấy danh sách địa chỉ IP cục bộ trên tất cả card mạng của máy tính này."""
+        """Lấy danh sách địa chỉ IPv4 cục bộ trên tất cả card mạng đang hoạt động."""
         ips = []
+
+        def _add(ip_val):
+            s = str(ip_val).strip()
+            if s and not s.startswith("127.") and s != "0.0.0.0" and s not in ips:
+                ips.append(s)
+
+        # Ưu tiên IP của card mạng có tuyến ra ngoài (thường là LAN/Wi-Fi chính)
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.settimeout(0.3)
+            sock.connect(("8.8.8.8", 80))
+            _add(sock.getsockname()[0])
+            sock.close()
+        except Exception:
+            pass
+
         try:
             hostname = socket.gethostname()
             for ip in socket.gethostbyname_ex(hostname)[2]:
-                if not ip.startswith("127."):
-                    ips.append(ip)
+                _add(ip)
         except Exception:
             pass
         return ips
@@ -530,24 +559,99 @@ class LNCClient:
         """Kiểm tra xem target_ip có cùng dải subnet mạng (/24) với máy tính không."""
         clean_ip = str(target_ip).strip()
         local_ips = cls.get_local_ips()
-        if not local_ips or not clean_ip:
+        if not cls.is_valid_ipv4(clean_ip):
+            return False, "Địa chỉ IP không đúng định dạng IPv4 (ví dụ: 192.168.1.100)", local_ips
+        if not local_ips:
             return True, "Không xác định", local_ips
 
-        target_parts = clean_ip.split(".")
-        if len(target_parts) != 4:
-            return False, "Địa chỉ IP không đúng định dạng", local_ips
-
-        target_prefix = ".".join(target_parts[:3])
+        target_prefix = ".".join(clean_ip.split(".")[:3])
         matches = [lip for lip in local_ips if ".".join(lip.split(".")[:3]) == target_prefix]
         if matches:
             return True, f"Cùng dải mạng với {matches[0]}", local_ips
-        else:
-            return False, f"Lệch dải mạng (PC: {', '.join(local_ips)} != CNC: {clean_ip})", local_ips
+        return False, f"Lệch dải mạng /24 (PC: {', '.join(local_ips)} != CNC: {clean_ip})", local_ips
+
+    @staticmethod
+    def _is_tcp_port_open(ip, port, timeout=0.3):
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(timeout)
+        try:
+            return s.connect_ex((ip, int(port))) == 0
+        except Exception:
+            return False
+        finally:
+            s.close()
 
     @classmethod
-    def scan_network_cnc(cls, timeout_sec=2.5):
-        """Dò tìm các máy CNC đang kết nối trong mạng LAN qua bảng ARP và cổng dịch vụ."""
-        candidates = []
+    def _classify_scan_ports(cls, ip, open_ports, mac="Unknown"):
+        """Phân loại thiết bị từ danh sách cổng mở, ưu tiên đúng dịch vụ CNC."""
+        if not open_ports:
+            return None
+        is_gateway_guess = ip.endswith(".1")
+        if 5555 in open_ports:
+            return {
+                "ip": ip,
+                "mac": mac,
+                "port": 5555,
+                "type": "LNC Controller (Bảo Nguyên)",
+                "protocol": "lnc",
+                "priority": 0,
+            }
+        if 2100 in open_ports:
+            return {
+                "ip": ip,
+                "mac": mac,
+                "port": 2100,
+                "type": "LNC FTP Service (Port 2100)",
+                "protocol": "ftp",
+                "priority": 1,
+            }
+        if 21 in open_ports:
+            label = "FTP (Có thể là Router)" if is_gateway_guess else "Máy CNC FTP (Port 21)"
+            return {
+                "ip": ip,
+                "mac": mac,
+                "port": 21,
+                "type": label,
+                "protocol": "ftp",
+                "priority": 4 if is_gateway_guess else 2,
+            }
+        if 502 in open_ports and 445 not in open_ports:
+            return {
+                "ip": ip,
+                "mac": mac,
+                "port": 502,
+                "type": "Modbus / LNC Controller (Port 502)",
+                "protocol": "lnc",
+                "priority": 3,
+            }
+        if 445 in open_ports:
+            label = "Router / Share SMB (Port 445)" if is_gateway_guess else "Máy tính / Share SMB (Syntec / PC)"
+            return {
+                "ip": ip,
+                "mac": mac,
+                "port": 445,
+                "type": label,
+                "protocol": "smb",
+                "priority": 5,
+            }
+        return None
+
+    @classmethod
+    def scan_network_cnc(cls, timeout_sec=3.0):
+        """Quét toàn dải /24 trên các card mạng LAN đang bật và bảng ARP để tìm máy CNC."""
+        mac_map = {}
+        candidate_ips = []
+        seen = set()
+
+        def _add_candidate(ip_val):
+            s = str(ip_val).strip()
+            if not cls.is_valid_ipv4(s) or s in seen:
+                return
+            if s.endswith(".255") or s.startswith(("224.", "239.", "127.", "255.", "0.")):
+                return
+            seen.add(s)
+            candidate_ips.append(s)
+
         startupinfo, creationflags = _get_subprocess_flags()
         try:
             res = subprocess.run(
@@ -562,64 +666,126 @@ class LNCClient:
                 m = re.search(r"(\d+\.\d+\.\d+\.\d+)\s+([0-9a-fA-F\-]{17})", line)
                 if m:
                     ip, mac = m.group(1), m.group(2)
-                    if not (ip.endswith(".255") or ip.startswith(("224.", "239.", "127.", "255."))):
-                        candidates.append((ip, mac))
+                    if not (ip.endswith(".255") or ip.startswith(("224.", "239.", "127.", "255.", "0."))):
+                        mac_map[ip] = mac
+                        _add_candidate(ip)
         except Exception:
             pass
 
-        # Thêm các IP CNC phổ biến nếu chưa có trong ARP
         local_ips = cls.get_local_ips()
-        for lip in local_ips:
+        local_ip_set = set(local_ips)
+        non_apipa = [lip for lip in local_ips if not lip.startswith("169.254.")]
+        scan_bases = non_apipa if non_apipa else local_ips
+
+        scanned_prefixes = set()
+        for lip in scan_bases:
             prefix = ".".join(lip.split(".")[:3])
-            for last in ("145", "146", "147", "100", "105", "200"):
+            if prefix in scanned_prefixes:
+                continue
+            scanned_prefixes.add(prefix)
+            # Ưu tiên quét các đuôi CNC phổ biến trước rồi phủ kín toàn bộ 1..254
+            for last in range(1, 255):
                 cand_ip = f"{prefix}.{last}"
-                if not any(c[0] == cand_ip for c in candidates):
-                    candidates.append((cand_ip, "Unknown"))
+                if cand_ip not in local_ip_set:
+                    _add_candidate(cand_ip)
+
+        probe_ports = (5555, 2100, 21, 502, 445)
+
+        def _probe(ip):
+            open_ports = []
+            # Quét đủ tất cả cổng đặc trưng, không dừng sớm ở 445
+            for port in probe_ports:
+                if cls._is_tcp_port_open(ip, port, timeout=0.25):
+                    open_ports.append(port)
+            if not open_ports:
+                return None
+            info = cls._classify_scan_ports(ip, open_ports, mac=mac_map.get(ip, "Unknown"))
+            if info:
+                info["open_ports"] = open_ports
+            return info
 
         detected = []
-
-        def _probe(item):
-            ip, mac = item
-            for port, ptype, proto_key in [
-                (5555, "LNC Controller (Bảo Nguyên)", "lnc"),
-                (445, "Syntec / Shanlong (Tân Đài)", "smb"),
-                (2100, "LNC FTP Service", "lnc"),
-                (21, "Máy Phay / Tiện CNC (FTP)", "ftp")
-            ]:
-                try:
-                    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                    s.settimeout(0.35)
-                    r = s.connect_ex((ip, port))
-                    s.close()
-                    if r == 0:
-                        return {"ip": ip, "mac": mac, "port": port, "type": ptype, "protocol": proto_key}
-                except Exception:
-                    pass
-            return None
-
-        with concurrent.futures.ThreadPoolExecutor(max_workers=30) as executor:
-            for res_item in executor.map(_probe, candidates):
-                if res_item and not any(d["ip"] == res_item["ip"] for d in detected):
+        max_workers = min(100, max(20, len(candidate_ips))) if candidate_ips else 20
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+            for res_item in executor.map(_probe, candidate_ips):
+                if res_item:
                     detected.append(res_item)
 
+        def _sort_key(d):
+            octets = tuple(int(x) for x in d["ip"].split("."))
+            return (d.get("priority", 9), octets)
+
+        detected.sort(key=_sort_key)
         return detected
+
+    @classmethod
+    def diagnose_endpoint(cls, ip, port=5555, timeout_ms=1000):
+        """Chẩn đoán kết nối IP:Port (dùng cho nút Thử Kết Nối trong Cài Đặt)."""
+        clean_ip = str(ip).strip()
+        try:
+            target_port = int(port)
+        except Exception:
+            target_port = 5555
+
+        if not clean_ip:
+            return False, "error", "Chưa nhập địa chỉ IP của máy CNC."
+        if not cls.is_valid_ipv4(clean_ip):
+            return False, "error", f"Địa chỉ IP '{clean_ip}' không đúng định dạng (VD: 192.168.1.100)."
+
+        is_same_subnet, _subnet_msg, local_ips = cls.check_subnet(clean_ip)
+        pc_ip_text = ", ".join(local_ips) if local_ips else "Chưa có IP"
+
+        ping_ok = cls.ping_host(clean_ip, timeout_ms=timeout_ms)
+        port_open = cls._is_tcp_port_open(clean_ip, target_port, timeout=1.0)
+
+        if port_open:
+            if ping_ok:
+                return True, "ok", f"✓ Kết nối TỐT! Máy CNC {clean_ip}:{target_port} đang sẵn sàng (IP PC: {pc_ip_text})."
+            return True, "ok", f"✓ Cổng {clean_ip}:{target_port} ĐANG MỞ (dù Ping bị chặn). Có thể kết nối! (IP PC: {pc_ip_text})"
+
+        # Thử dò các cổng CNC phổ biến khác nếu cổng đang chọn bị đóng
+        alt_ports = [p for p in (5555, 2100, 21, 502, 445) if p != target_port]
+        open_alts = [p for p in alt_ports if cls._is_tcp_port_open(clean_ip, p, timeout=0.5)]
+        if open_alts:
+            alt_text = ", ".join(str(p) for p in open_alts)
+            return False, "warn", (
+                f"⚠ Cổng {target_port} trên {clean_ip} đang đóng, nhưng mở cổng: {alt_text}. "
+                f"Hãy đổi Hệ ĐK / Cổng kết nối tương ứng."
+            )
+
+        if ping_ok:
+            if clean_ip.endswith(".1"):
+                return False, "warn", (
+                    f"⚠ {clean_ip} có Ping nhưng KHÔNG mở cổng {target_port}. "
+                    f"Đây thường là IP Router/Modem, hãy xem đúng IP trên màn hình máy CNC."
+                )
+            return False, "warn", (
+                f"⚠ Có Ping tới {clean_ip} nhưng cổng {target_port} chưa mở. "
+                f"Kiểm tra phần mềm LNC hoặc mục 'Giám sát mạng' trên máy CNC."
+            )
+
+        if not is_same_subnet and local_ips:
+            return False, "error", (
+                f"✖ LỆCH DẢI MẠNG: PC đang ở {pc_ip_text}, máy CNC là {clean_ip}. "
+                f"Đặt IP card mạng PC về cùng dải {'.'.join(clean_ip.split('.')[:3])}.x (VD: .10)."
+            )
+
+        return False, "error", (
+            f"✖ Không tới được {clean_ip}:{target_port} (IP PC: {pc_ip_text}). "
+            f"Kiểm tra dây LAN/cổng mạng trên máy CNC, trùng IP, hoặc IP PC có khớp mục 'Giám sát mạng' trên CNC không."
+        )
 
     def test_connection(self):
         """Kiểm tra máy CNC tại địa chỉ IP chỉ định với chẩn đoán chi tiết mạng."""
         ip = self.host.strip()
         if not ip:
             return False, "Chưa nhập địa chỉ IP của máy CNC!"
+        if not self.is_valid_ipv4(ip):
+            return False, f"Địa chỉ IP '{ip}' không đúng định dạng IPv4 (ví dụ: 192.168.1.100)."
 
-        # 1. Kiểm tra dải mạng giữa PC và Máy CNC
-        is_same_subnet, subnet_msg, local_ips = self.check_subnet(ip)
-        if not is_same_subnet and local_ips:
-            return False, (
-                f"LỆCH DẢI MẠNG (Subnet Mismatch):\n"
-                f"• IP Máy tính hiện tại: {', '.join(local_ips)}\n"
-                f"• IP Máy CNC nhập vào: {ip}\n\n"
-                f"⚠️ Máy tính và máy CNC không cùng dải mạng nên không thể nhìn thấy nhau!\n"
-                f"👉 Khắc phục: Vào Network Connections trên máy tính -> Đặt IP card mạng LAN về cùng dải mạng với máy CNC (ví dụ: {'.'.join(ip.split('.')[:3])}.100)."
-            )
+        # 1. Ghi nhận dải mạng (KHÔNG chặn sớm vì xưởng có thể dùng /16, /22, /23 hoặc định tuyến LAN)
+        is_same_subnet, _subnet_msg, local_ips = self.check_subnet(ip)
+        pc_ip_text = ", ".join(local_ips) if local_ips else "Chưa xác định"
 
         # 2. Kiểm tra Ping ICMP vật lý
         ping_ok = self.ping_host(ip, timeout_ms=1200)
@@ -636,15 +802,8 @@ class LNCClient:
 
         def _check_port(p_info):
             port, label = p_info
-            try:
-                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                s.settimeout(0.7)
-                res = s.connect_ex((ip, port))
-                s.close()
-                if res == 0:
-                    return (port, label)
-            except Exception:
-                pass
+            if self._is_tcp_port_open(ip, port, timeout=0.7):
+                return (port, label)
             return None
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=5) as executor:
@@ -666,25 +825,48 @@ class LNCClient:
                 f"👉 Vui lòng đổi ô 'Hệ điều khiển' sang 'Windows Share SMB (Port 445)' để kết nối!"
             )
 
+        # Nếu có mở cổng 2100 (LNC FTP) mà cổng 5555 không nhận:
+        if any(p[0] == 2100 for p in active_ports) and not any(p[0] == 5555 for p in active_ports):
+            return False, (
+                f"Máy CNC tại ({ip}) đang mở cổng 2100 (LNC FTP), không phải cổng 5555.\n"
+                f"👉 Vui lòng đổi ô 'Hệ điều khiển' sang 'FTP Service (Port 21 / 2100)' và cổng 2100 để kết nối!"
+            )
+
         # Nếu có mở cổng 21 (FTP):
         if any(p[0] == 21 for p in active_ports) and not any(p[0] == 5555 for p in active_ports):
             return False, (
                 f"Máy CNC tại ({ip}) đang mở cổng 21 (Chuẩn FTP), không phải chuẩn LNC.\n"
-                f"👉 Vui lòng đổi ô 'Hệ điều khiển' sang 'FTP Service (Port 21)' để kết nối!"
+                f"👉 Vui lòng đổi ô 'Hệ điều khiển' sang 'FTP Service (Port 21 / 2100)' để kết nối!"
             )
 
         # Nếu ping thành công nhưng cổng LNC chưa mở:
         if ping_ok:
+            extra_hint = (
+                "\n⚠️ Lưu ý: Địa chỉ đuôi .1 thường là Router/Modem mạng, hãy kiểm tra lại IP thật trên màn hình máy CNC."
+                if ip.endswith(".1")
+                else "\nVui lòng kiểm tra màn hình máy CNC xem phần mềm điều khiển LNC đã khởi động xong chưa hoặc mục 'Giám sát mạng' có đang giới hạn IP máy tính khác không."
+            )
             return False, (
-                f"Máy CNC ({ip}) CÓ phản hồi Ping mạng LAN, nhưng cổng điều khiển (5555) chưa mở.\n"
-                f"Vui lòng kiểm tra màn hình máy CNC xem phần mềm điều khiển LNC đã khởi động xong chưa."
+                f"Máy CNC ({ip}) CÓ phản hồi Ping mạng LAN, nhưng cổng điều khiển (5555) chưa mở."
+                f"{extra_hint}"
+            )
+
+        # Nếu không ping được và lệch dải /24:
+        if not is_same_subnet and local_ips:
+            return False, (
+                f"LỆCH DẢI MẠNG (Subnet Mismatch):\n"
+                f"• IP Máy tính hiện tại: {pc_ip_text}\n"
+                f"• IP Máy CNC nhập vào: {ip}\n\n"
+                f"⚠️ Máy tính và máy CNC không cùng dải mạng nên không thể nhìn thấy nhau!\n"
+                f"👉 Khắc phục: Đặt IP card mạng LAN máy tính về cùng dải {'.'.join(ip.split('.')[:3])}.x (ví dụ: {'.'.join(ip.split('.')[:3])}.10)."
             )
 
         # Không ping được và không mở cổng nào:
         return False, (
-            f"Không thể kết nối tới máy CNC ({ip}).\n"
-            f"• Máy CNC đang tắt nguồn hoặc chưa cắm cáp mạng LAN.\n"
-            f"• Hoặc IP máy tính ({', '.join(local_ips)}) và máy CNC ({ip}) chưa thông mạng."
+            f"Không thể kết nối tới máy CNC ({ip}) từ IP máy tính ({pc_ip_text}).\n"
+            f"• Kiểm tra nguồn máy CNC và dây cáp LAN (đúng cổng mạng đang bật trên tủ điều khiển).\n"
+            f"• Kiểm tra không bị trùng IP {ip} với thiết bị khác trong mạng.\n"
+            f"• Nếu máy CNC vừa đổi IP, hãy khởi động lại máy CNC và kiểm tra mục 'Giám sát mạng' (để 0.0.0.0 hoặc đúng IP máy tính)."
         )
 
     # --------------------------------------------------------------------------

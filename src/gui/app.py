@@ -2143,7 +2143,7 @@ class CNCApp:
         # Cập nhật tiêu đề bảng CNC và tiêu đề cửa sổ chính
         if hasattr(self, "cnc_frame"):
             self.cnc_frame.config(text=f" 📠 Máy CNC: {name} ({host}) ")
-        self.root.title(f"CNC LAN Transfer v1.02 - Quản Lý & Truyền Tệp CNC [{name} - {host}]")
+        self.root.title(f"CNC LAN Transfer {T.APP_VERSION} - Quản Lý & Truyền Tệp CNC [{name} - {host}]")
 
     def _load_current_machine(self):
         """Hàm tương thích cũ, chuyển tiếp sang _refresh_machine_combobox."""
@@ -2321,17 +2321,21 @@ class CNCApp:
         e_ip = tk.Entry(grid_f, textvariable=var_ip, font=T.FONT_MONO, **entry_kw)
         e_ip.grid(row=1, column=1, sticky="ew", pady=5, ipady=2)
 
-        def _on_ip_found_from_scan(found_ip, found_type=""):
+        def _on_ip_found_from_scan(found_ip, found_type="", found_port=None):
             var_ip.set(found_ip)
-            if "Syntec" in found_type or "SMB" in found_type:
+            p_str = str(found_port).strip() if found_port is not None else ""
+            if p_str == "445" or "Syntec" in found_type or "SMB" in found_type:
                 var_proto_disp.set("Syntec / Shanlong (Port 445 SMB)")
                 var_port.set("445")
-            elif "FTP" in found_type and "LNC" not in found_type:
-                var_proto_disp.set("FTP Service (Port 21)")
-                var_port.set("21")
+                var_folder.set("GCode")
+            elif p_str in ("2100", "21") or ("FTP" in found_type):
+                var_proto_disp.set("FTP Service (Port 21 / 2100)")
+                var_port.set(p_str if p_str in ("2100", "21") else "21")
+                var_folder.set("/")
             else:
                 var_proto_disp.set("LNC Controller (Khuyên dùng)")
-                var_port.set("5555")
+                var_port.set(p_str or "5555")
+                var_folder.set("/")
 
         btn_scan = T.RoundedButton(
             grid_f, text="Dò IP LAN", font=T.FONT_SM_BOLD, padx=10, pady=4, radius=6,
@@ -2386,8 +2390,15 @@ class CNCApp:
 
         grid_f.columnconfigure(1, weight=1)
 
-        lbl_status = tk.Label(right_frame, text="", font=T.FONT_UI_BOLD, bg=T.SURFACE, fg=T.GREEN_TEXT)
+        lbl_status = tk.Label(
+            right_frame, text="", font=T.FONT_UI_BOLD, bg=T.SURFACE, fg=T.GREEN_TEXT,
+            justify="left", anchor="w", wraplength=390
+        )
         lbl_status.pack(fill="x", pady=6)
+        right_frame.bind(
+            "<Configure>",
+            lambda e: lbl_status.config(wraplength=max(240, e.width - 12))
+        )
 
         # Action buttons for right frame
         act_f = tk.Frame(right_frame, bg=T.SURFACE)
@@ -2486,24 +2497,11 @@ class CNCApp:
             dlg.update_idletasks()
 
             def _run_test():
-                reachable = LNCClient.ping_host(ip, timeout_ms=1000)
-                port_open = False
-                if reachable:
-                    try:
-                        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                        s.settimeout(1.2)
-                        port_open = (s.connect_ex((ip, port)) == 0)
-                        s.close()
-                    except Exception:
-                        pass
+                ok, level, msg = LNCClient.diagnose_endpoint(ip, port, timeout_ms=1000)
 
                 def _update_ui():
-                    if reachable and port_open:
-                        lbl_status.config(text=f"✓ Kết nối TỐT! Máy CNC {ip}:{port} đang sẵn sàng.", fg=T.GREEN_TEXT)
-                    elif reachable and not port_open:
-                        lbl_status.config(text=f"⚠️ Có Ping tới {ip} nhưng Cổng {port} chưa mở! (Kiểm tra lại máy CNC)", fg=T.AMBER_TEXT)
-                    else:
-                        lbl_status.config(text=f"❌ Không kết nối được {ip}. Máy CNC đang tắt hoặc rút dây mạng.", fg=T.ERROR_TEXT)
+                    color = T.GREEN_TEXT if ok else (T.AMBER_TEXT if level == "warn" else T.ERROR_TEXT)
+                    lbl_status.config(text=msg, fg=color)
 
                 self.ui_queue.put(_update_ui)
 
@@ -2561,6 +2559,9 @@ class CNCApp:
             if not sel:
                 return
             m_id = sel[0]
+            # Tự lưu thay đổi đang gõ trong form để không mất IP nhập thủ công
+            if var_m_id.get().strip() == m_id:
+                _save_machine_from_dialog()
             curr = self.config_mgr.get_machine(m_id)
             if not curr:
                 return
@@ -2570,7 +2571,7 @@ class CNCApp:
             self._load_machine_details(curr)
             self._refresh_machine_combobox()
             name = curr.get("name", "Máy CNC")
-            lbl_status.config(text=f"⭐ Đã kích hoạt máy '{name}' làm việc trên màn hình chính!", fg=T.TEAL_TEXT)
+            lbl_status.config(text=f"⭐ Đã kích hoạt máy '{name}' ({curr.get('host')}) làm việc trên màn hình chính!", fg=T.TEAL_TEXT)
 
         # Nút bấm bên trái
         btn_add = T.RoundedButton(
@@ -2694,25 +2695,32 @@ class CNCApp:
                 return
             item = scan_tree.item(sel[0])
             vals = item["values"]
-            chosen_ip = str(vals[0])
-            chosen_type = str(vals[1])
+            chosen_ip = str(vals[0]).strip()
+            chosen_type = str(vals[1]).strip()
+            chosen_port = str(vals[3]).strip() if len(vals) > 3 else ""
 
             if on_ip_selected:
-                on_ip_selected(chosen_ip, chosen_type)
+                try:
+                    on_ip_selected(chosen_ip, chosen_type, chosen_port)
+                except TypeError:
+                    on_ip_selected(chosen_ip, chosen_type)
                 dlg.destroy()
                 return
 
             self.ip_var.set(chosen_ip)
             self.lnc_client.host = chosen_ip
-            if "Syntec" in chosen_type or "SMB" in chosen_type:
+            if chosen_port == "445" or "Syntec" in chosen_type or "SMB" in chosen_type:
                 self.proto_display_var.set("Syntec / Shanlong (Port 445 SMB)")
                 self.port_var.set("445")
-            elif "FTP" in chosen_type and "LNC" not in chosen_type:
-                self.proto_display_var.set("FTP Service (Port 21)")
-                self.port_var.set("21")
+                self.cnc_dir_var.set("GCode")
+            elif chosen_port in ("2100", "21") or ("FTP" in chosen_type):
+                self.proto_display_var.set("FTP Service (Port 21 / 2100)")
+                self.port_var.set(chosen_port if chosen_port in ("2100", "21") else "21")
+                self.cnc_dir_var.set("/")
             else:
                 self.proto_display_var.set("LNC Controller (Khuyên dùng)")
-                self.port_var.set("5555")
+                self.port_var.set(chosen_port or "5555")
+                self.cnc_dir_var.set("/")
 
             dlg.destroy()
             self._save_current_machine()
@@ -2857,27 +2865,30 @@ class CNCApp:
                 client = LNCClient(host=ip, timeout=3.0)
                 success, msg = client.test_connection()
 
-                # THÔNG MINH: Nếu LNC 5555 thất bại nhưng phát hiện máy CNC đang mở cổng 21 (FTP):
-                if not success and ("đang mở cổng 21" in msg or "Chuẩn FTP" in msg):
-                    ftp_test = FTPClient(
-                        host=ip,
-                        port=21,
-                        username=machine.get("username", "1111"),
-                        password=machine.get("password", "1111"),
-                        timeout=3
-                    )
-                    ftp_ok, ftp_msg = ftp_test.test_connection(machine.get("remote_folder", "/"))
-                    if ftp_ok:
-                        proto = "ftp"
-                        success = True
-                        msg = f"Đã tự động nhận diện và kết nối thành công máy CNC qua chuẩn FTP (Port 21)!\n{ftp_msg}"
-                        self._schedule_ui(lambda: (
-                            self.proto_display_var.set("FTP Service (Port 21)"),
-                            self.port_var.set("21")
-                        ))
-                        machine["protocol"] = "ftp"
-                        machine["port"] = 21
-                        self.config_mgr.add_or_update_machine(machine)
+                # THÔNG MINH: Nếu LNC 5555 thất bại nhưng phát hiện máy CNC đang mở cổng FTP (21 / 2100):
+                if not success and ("đang mở cổng 21" in msg or "đang mở cổng 2100" in msg or "Chuẩn FTP" in msg or "LNC FTP" in msg):
+                    fallback_ports = [2100, 21] if "2100" in msg else [21, 2100]
+                    for fp in fallback_ports:
+                        ftp_test = FTPClient(
+                            host=ip,
+                            port=fp,
+                            username=machine.get("username", "1111"),
+                            password=machine.get("password", "1111"),
+                            timeout=3
+                        )
+                        ftp_ok, ftp_msg = ftp_test.test_connection(machine.get("remote_folder", "/"))
+                        if ftp_ok:
+                            proto = "ftp"
+                            success = True
+                            msg = f"Đã tự động nhận diện và kết nối thành công máy CNC qua chuẩn FTP (Port {fp})!\n{ftp_msg}"
+                            self._schedule_ui(lambda p=str(fp): (
+                                self.proto_display_var.set("FTP Service (Port 21 / 2100)"),
+                                self.port_var.set(p)
+                            ))
+                            machine["protocol"] = "ftp"
+                            machine["port"] = fp
+                            self.config_mgr.add_or_update_machine(machine)
+                            break
 
             elif proto == "ftp":
                 try:
