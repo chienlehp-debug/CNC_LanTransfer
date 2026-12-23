@@ -248,6 +248,53 @@ class LncBridge
         return clean.TrimEnd('/');
     }
 
+    static Dictionary<string, string> LoadNameMap(string path)
+    {
+        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (string.IsNullOrEmpty(path) || !File.Exists(path)) return map;
+        foreach (string line in File.ReadAllLines(path, Encoding.UTF8))
+        {
+            if (string.IsNullOrEmpty(line)) continue;
+            int tab = line.IndexOf('\t');
+            if (tab <= 0) continue;
+            string k = line.Substring(0, tab).Trim();
+            string v = line.Substring(tab + 1).Trim();
+            if (!string.IsNullOrEmpty(k) && !string.IsNullOrEmpty(v))
+                map[k] = v;
+        }
+        return map;
+    }
+
+    static bool IsPrintableAscii(string s)
+    {
+        if (string.IsNullOrEmpty(s)) return false;
+        foreach (char ch in s)
+        {
+            if (ch < 0x20 || ch > 0x7E) return false;
+        }
+        return true;
+    }
+
+    static void ParseUploadFlags(string[] args, int startIdx, out bool autoShorten, out Dictionary<string, string> nameMap)
+    {
+        autoShorten = false;
+        nameMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        for (int i = startIdx; i < args.Length; i++)
+        {
+            string a = args[i] ?? "";
+            if (a.Equals("--auto-shorten", StringComparison.OrdinalIgnoreCase))
+            {
+                autoShorten = true;
+            }
+            else if (a.StartsWith("--name-map=", StringComparison.OrdinalIgnoreCase))
+            {
+                string mapPath = a.Substring("--name-map=".Length).Trim('"');
+                var loaded = LoadNameMap(mapPath);
+                foreach (var kv in loaded) nameMap[kv.Key] = kv.Value;
+            }
+        }
+    }
+
     static bool EnsureRemoteDir(string remoteFolder)
     {
         byte s1, s2;
@@ -781,7 +828,19 @@ class LncBridge
                 }
 
                 string origName = Path.GetFileName(localFilePath);
-                string targetName = NormalizeLncFileName(origName);
+                bool autoShorten;
+                Dictionary<string, string> nameMap;
+                ParseUploadFlags(args, args.Length >= 4 ? 4 : 3, out autoShorten, out nameMap);
+                string mappedFile;
+                string targetName;
+                if (nameMap.TryGetValue("FILE", out mappedFile) && IsPrintableAscii(mappedFile) && Encoding.UTF8.GetByteCount(mappedFile) <= LNC_MAX_NAME_BYTES)
+                {
+                    targetName = mappedFile;
+                }
+                else
+                {
+                    targetName = NormalizeLncFileName(origName);
+                }
 
                 if (!InitAndConnect(ip, 3500))
                 {
@@ -848,41 +907,58 @@ class LncBridge
                     return;
                 }
 
-                // KHONG tu dong rut gon ten thu muc: kiem tra nghiem ngat gioi han 31 byte ASCII cua scif_dll.dll
+                bool autoShorten;
+                Dictionary<string, string> nameMap;
+                ParseUploadFlags(args, 4, out autoShorten, out nameMap);
+
+                // Tach thu muc cha tren CNC va ten thu muc dich
                 int lastSlash = rawRemoteFolder.LastIndexOf('/');
                 string baseParent = lastSlash > 0 ? rawRemoteFolder.Substring(0, lastSlash) : DEFAULT_FOLDER;
                 string rawDestName = lastSlash > 0 ? rawRemoteFolder.Substring(lastSlash + 1) : Path.GetFileName(localFolderPath.TrimEnd('\\', '/'));
+                string mappedRoot;
+                if (nameMap.TryGetValue("ROOT", out mappedRoot) && !string.IsNullOrEmpty(mappedRoot))
+                {
+                    rawDestName = mappedRoot;
+                }
                 string remoteFolder = baseParent + "/" + rawDestName;
 
-                bool destNonAscii = false;
-                foreach (char ch in rawDestName)
-                {
-                    if (ch < 0x20 || ch > 0x7E) { destNonAscii = true; break; }
-                }
+                bool destNonAscii = !IsPrintableAscii(rawDestName);
                 if (destNonAscii || Encoding.UTF8.GetByteCount(remoteFolder) > LNC_MAX_PATH_BYTES)
                 {
-                    Console.WriteLine("{{\"success\":false,\"code\":\"PATH_TOO_LONG\",\"error\":\"Ten thu muc '{0}' vuot gioi han 31 byte ASCII cua scif_dll.dll (khong tu dong rut gon).\"}}",
-                        EscapeJson(remoteFolder));
-                    return;
+                    if (!autoShorten)
+                    {
+                        Console.WriteLine("{{\"success\":false,\"code\":\"PATH_TOO_LONG\",\"error\":\"Ten thu muc '{0}' vuot gioi han 31 byte ASCII cua scif_dll.dll (khong tu dong rut gon).\"}}",
+                            EscapeJson(remoteFolder));
+                        return;
+                    }
+                    int availRoot = LNC_MAX_PATH_BYTES - baseParent.Length - 1;
+                    if (availRoot < 1)
+                    {
+                        Console.WriteLine("{{\"success\":false,\"code\":\"PATH_TOO_LONG\",\"error\":\"Thu muc '{0}' tren CNC da dat gioi han 31 ky tu, vui long quay ve '/' truoc khi nap thu muc moi.\"}}",
+                            EscapeJson(baseParent));
+                        return;
+                    }
+                    rawDestName = ShortenSegment(rawDestName, availRoot);
+                    remoteFolder = baseParent + "/" + rawDestName;
                 }
 
-                // Kiem tra toan bo thu muc con truoc khi ket noi de dam bao giu nguyen 100% ten thu muc
-                for (int i = 0; i < localFiles.Length; i++)
+                // Kiem tra toan bo thu muc con truoc khi ket noi neu KHONG bat --auto-shorten
+                if (!autoShorten)
                 {
-                    string relPathChk = localFiles[i].Substring(localFolderPath.Length).TrimStart('\\', '/');
-                    string relDirChk = (Path.GetDirectoryName(relPathChk) ?? "").Replace('\\', '/');
-                    if (string.IsNullOrEmpty(relDirChk)) continue;
-                    string fullSubChk = remoteFolder + "/" + relDirChk;
-                    bool subNonAscii = false;
-                    foreach (char ch in relDirChk)
+                    for (int i = 0; i < localFiles.Length; i++)
                     {
-                        if (ch < 0x20 || ch > 0x7E) { subNonAscii = true; break; }
-                    }
-                    if (subNonAscii || Encoding.UTF8.GetByteCount(fullSubChk) > LNC_MAX_PATH_BYTES)
-                    {
-                        Console.WriteLine("{{\"success\":false,\"code\":\"PATH_TOO_LONG\",\"error\":\"Thu muc con '{0}' vuot gioi han 31 byte ASCII cua scif_dll.dll (khong tu dong rut gon).\"}}",
-                            EscapeJson(fullSubChk));
-                        return;
+                        string relPathChk = localFiles[i].Substring(localFolderPath.Length).TrimStart('\\', '/');
+                        string relDirChk = (Path.GetDirectoryName(relPathChk) ?? "").Replace('\\', '/');
+                        if (string.IsNullOrEmpty(relDirChk)) continue;
+                        string mappedSubChk;
+                        string effRelDirChk = nameMap.TryGetValue("DIR:" + relDirChk, out mappedSubChk) ? mappedSubChk : relDirChk;
+                        string fullSubChk = remoteFolder + "/" + effRelDirChk;
+                        if (!IsPrintableAscii(effRelDirChk) || Encoding.UTF8.GetByteCount(fullSubChk) > LNC_MAX_PATH_BYTES)
+                        {
+                            Console.WriteLine("{{\"success\":false,\"code\":\"PATH_TOO_LONG\",\"error\":\"Thu muc con '{0}' vuot gioi han 31 byte ASCII cua scif_dll.dll (khong tu dong rut gon).\"}}",
+                                EscapeJson(fullSubChk));
+                            return;
+                        }
                     }
                 }
 
@@ -921,47 +997,133 @@ class LncBridge
                 long totalBytes = 0;
                 string firstError = "";
 
-                // Map tung thu muc con -> remoteDir (giu nguyen ten thu muc, khong rut gon)
+                // Map tung thu muc con -> (remoteDir, flattenedPrefix)
                 var subDirMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                var subPrefixMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                var usedSubDirsByParent = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
                 var usedFilesByDir = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
                 var existingFilesCache = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
                 existingFilesCache[remoteFolder] = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+                string origRootName = Path.GetFileName(localFolderPath.TrimEnd('\\', '/'));
+                if (!rawDestName.Equals(origRootName, StringComparison.Ordinal)) renamedCount++;
 
                 for (int i = 0; i < localFiles.Length; i++)
                 {
                     string fPath = localFiles[i];
                     string relPath = fPath.Substring(localFolderPath.Length).TrimStart('\\', '/');
+                    string relPathNorm = relPath.Replace('\\', '/');
                     string relDir = (Path.GetDirectoryName(relPath) ?? "").Replace('\\', '/');
                     string origFileName = Path.GetFileName(fPath);
 
                     string targetFolder = remoteFolder;
+                    string flatPrefix = "";
 
                     if (!string.IsNullOrEmpty(relDir))
                     {
                         if (!subDirMap.ContainsKey(relDir))
                         {
-                            string nextRemote = remoteFolder + "/" + relDir;
-                            byte subS1, subS2;
-                            if (!EnsureRemoteDir(nextRemote, out subS1, out subS2))
+                            string mappedRelDir;
+                            string accPrefix = "";
+                            string curRemote = remoteFolder;
+
+                            if (nameMap.TryGetValue("DIR:" + relDir, out mappedRelDir)
+                                && IsPrintableAscii(mappedRelDir)
+                                && Encoding.UTF8.GetByteCount(remoteFolder + "/" + mappedRelDir) <= LNC_MAX_PATH_BYTES)
                             {
-                                failCount++;
-                                if (string.IsNullOrEmpty(firstError))
-                                    firstError = string.Format("Khong tao duoc thu muc con '{0}' (s1={1}, s2={2})", nextRemote, subS1, subS2);
-                                Console.WriteLine("{{\"progress\":true,\"index\":{0},\"total\":{1},\"file\":\"{2}\",\"remote_file\":\"{3}\",\"success\":false,\"error\":\"s1={4}, s2={5}\"}}",
-                                    i + 1, localFiles.Length, EscapeJson(origFileName), EscapeJson(origFileName), subS1, subS2);
-                                continue;
+                                string nextRemote = remoteFolder + "/" + mappedRelDir;
+                                byte subS1, subS2;
+                                if (EnsureRemoteDir(nextRemote, out subS1, out subS2))
+                                {
+                                    curRemote = nextRemote;
+                                    if (!existingFilesCache.ContainsKey(curRemote))
+                                        existingFilesCache[curRemote] = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                                }
+                                else if (!autoShorten)
+                                {
+                                    failCount++;
+                                    if (string.IsNullOrEmpty(firstError))
+                                        firstError = string.Format("Khong tao duoc thu muc con '{0}' (s1={1}, s2={2})", nextRemote, subS1, subS2);
+                                    Console.WriteLine("{{\"progress\":true,\"index\":{0},\"total\":{1},\"file\":\"{2}\",\"remote_file\":\"{3}\",\"success\":false,\"error\":\"s1={4}, s2={5}\"}}",
+                                        i + 1, localFiles.Length, EscapeJson(origFileName), EscapeJson(origFileName), subS1, subS2);
+                                    continue;
+                                }
+                                else
+                                {
+                                    accPrefix = ShortenSegment(relDir, 5) + "~";
+                                }
                             }
-                            subDirMap[relDir] = nextRemote;
-                            if (!existingFilesCache.ContainsKey(nextRemote))
-                                existingFilesCache[nextRemote] = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                            else if (autoShorten)
+                            {
+                                string[] segs = relDir.Split(new char[] { '/' }, StringSplitOptions.RemoveEmptyEntries);
+                                for (int si = 0; si < segs.Length; si++)
+                                {
+                                    int availSub = LNC_MAX_PATH_BYTES - curRemote.Length - 1;
+                                    if (availSub >= 5)
+                                    {
+                                        if (!usedSubDirsByParent.ContainsKey(curRemote))
+                                            usedSubDirsByParent[curRemote] = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                                        string shortSeg = ShortenSegment(segs[si], availSub, usedSubDirsByParent[curRemote]);
+                                        string nextRemote = curRemote + "/" + shortSeg;
+                                        byte subS1, subS2;
+                                        if (EnsureRemoteDir(nextRemote, out subS1, out subS2))
+                                        {
+                                            curRemote = nextRemote;
+                                            if (!existingFilesCache.ContainsKey(curRemote))
+                                                existingFilesCache[curRemote] = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                                        }
+                                        else
+                                        {
+                                            accPrefix += ShortenSegment(segs[si], 5) + "~";
+                                        }
+                                    }
+                                    else
+                                    {
+                                        accPrefix += ShortenSegment(segs[si], 5) + "~";
+                                    }
+                                }
+                            }
+                            else
+                            {
+                                string nextRemote = remoteFolder + "/" + relDir;
+                                byte subS1, subS2;
+                                if (!EnsureRemoteDir(nextRemote, out subS1, out subS2))
+                                {
+                                    failCount++;
+                                    if (string.IsNullOrEmpty(firstError))
+                                        firstError = string.Format("Khong tao duoc thu muc con '{0}' (s1={1}, s2={2})", nextRemote, subS1, subS2);
+                                    Console.WriteLine("{{\"progress\":true,\"index\":{0},\"total\":{1},\"file\":\"{2}\",\"remote_file\":\"{3}\",\"success\":false,\"error\":\"s1={4}, s2={5}\"}}",
+                                        i + 1, localFiles.Length, EscapeJson(origFileName), EscapeJson(origFileName), subS1, subS2);
+                                    continue;
+                                }
+                                curRemote = nextRemote;
+                                if (!existingFilesCache.ContainsKey(curRemote))
+                                    existingFilesCache[curRemote] = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                            }
+
+                            subDirMap[relDir] = curRemote;
+                            subPrefixMap[relDir] = accPrefix;
                         }
                         targetFolder = subDirMap[relDir];
+                        flatPrefix = subPrefixMap[relDir];
                     }
 
                     if (!usedFilesByDir.ContainsKey(targetFolder))
                         usedFilesByDir[targetFolder] = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-                    string remoteFileName = NormalizeLncFileName(origFileName, LNC_MAX_NAME_BYTES, usedFilesByDir[targetFolder]);
+                    string mappedFileName;
+                    string remoteFileName;
+                    if (nameMap.TryGetValue("FILE:" + relPathNorm, out mappedFileName)
+                        && IsPrintableAscii(mappedFileName)
+                        && Encoding.UTF8.GetByteCount(mappedFileName) <= LNC_MAX_NAME_BYTES)
+                    {
+                        remoteFileName = NormalizeLncFileName(mappedFileName, LNC_MAX_NAME_BYTES, usedFilesByDir[targetFolder]);
+                    }
+                    else
+                    {
+                        string candidateRaw = string.IsNullOrEmpty(flatPrefix) ? origFileName : (flatPrefix + origFileName);
+                        remoteFileName = NormalizeLncFileName(candidateRaw, LNC_MAX_NAME_BYTES, usedFilesByDir[targetFolder]);
+                    }
                     if (remoteFileName != origFileName) renamedCount++;
 
                     HashSet<string> existingInDir = existingFilesCache.ContainsKey(targetFolder)
@@ -1075,6 +1237,10 @@ class LncBridge
                     }
                 }
 
+                bool batchAutoShorten;
+                Dictionary<string, string> batchNameMap;
+                ParseUploadFlags(args, 4, out batchAutoShorten, out batchNameMap);
+
                 var usedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 int successCount = 0;
                 int failCount = 0;
@@ -1086,7 +1252,18 @@ class LncBridge
                 {
                     string fPath = validFiles[i];
                     string origName = Path.GetFileName(fPath);
-                    string targetName = NormalizeLncFileName(origName, LNC_MAX_NAME_BYTES, usedNames);
+                    string mappedBatchName;
+                    string targetName;
+                    if ((batchNameMap.TryGetValue("FILE:" + fPath, out mappedBatchName) || batchNameMap.TryGetValue("FILE:" + origName, out mappedBatchName))
+                        && IsPrintableAscii(mappedBatchName)
+                        && Encoding.UTF8.GetByteCount(mappedBatchName) <= LNC_MAX_NAME_BYTES)
+                    {
+                        targetName = NormalizeLncFileName(mappedBatchName, LNC_MAX_NAME_BYTES, usedNames);
+                    }
+                    else
+                    {
+                        targetName = NormalizeLncFileName(origName, LNC_MAX_NAME_BYTES, usedNames);
+                    }
                     if (targetName != origName) renamedCount++;
 
                     byte s1, s2;

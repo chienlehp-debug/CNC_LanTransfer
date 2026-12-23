@@ -88,6 +88,217 @@ class LNCClient:
         return res
 
     @classmethod
+    def _normalize_base_parent(cls, parent_folder="ncfiles_0"):
+        clean_parent = str(parent_folder or "ncfiles_0").replace("\\", "/").strip("/")
+        if not clean_parent or clean_parent == "ncfiles_0":
+            return "ncfiles_0"
+        if clean_parent.startswith("ncfiles_0/"):
+            return clean_parent
+        return f"ncfiles_0/{clean_parent}"
+
+    @classmethod
+    def validate_lnc_name(cls, name, max_len=31, is_folder=False):
+        """Kiểm tra tên đích ASCII chuẩn LNC: không rỗng, không dấu, không ký tự cấm, <= max_len byte."""
+        val = (name or "").strip()
+        if not val:
+            return False, "Tên không được để trống."
+        if max_len < 1:
+            return False, "Đường dẫn thư mục cha đã chạm giới hạn 31 byte LNC."
+        if not val.isascii() or any(ord(c) < 0x20 or ord(c) > 0x7E for c in val):
+            return False, "Chỉ cho phép ký tự ASCII không dấu (không tiếng Việt có dấu)."
+        forbidden = '<>:"|?*' if is_folder else '/\\:*?"<>|'
+        if any(c in forbidden for c in val):
+            return False, f"Chứa ký tự không hợp lệ ({forbidden})."
+        if not is_folder and ("/" in val or "\\" in val):
+            return False, "Tên tệp không được chứa '/' hoặc '\\'."
+        byte_len = len(val.encode("utf-8"))
+        if byte_len > max_len:
+            return False, f"Độ dài {byte_len} byte vượt giới hạn {max_len} byte."
+        return True, ""
+
+    @classmethod
+    def _make_unique_name(cls, candidate, max_len, used_set, is_file=False):
+        """Đảm bảo tên rút gọn không trùng nhau trong cùng thư mục (vẫn giữ <= max_len byte)."""
+        key = candidate.lower()
+        if key not in used_set:
+            used_set.add(key)
+            return candidate
+        dot_idx = candidate.rfind(".") if is_file else -1
+        ext = candidate[dot_idx:] if (0 < dot_idx and len(candidate) - dot_idx <= 8) else ""
+        stem = candidate[: -len(ext)] if ext else candidate
+        idx = 2
+        while True:
+            suf = f"_{idx}"
+            keep = max(1, max_len - len(ext) - len(suf))
+            new_name = (stem[:keep].rstrip("_ ") or stem[:keep]) + suf + ext
+            if new_name.lower() not in used_set:
+                used_set.add(new_name.lower())
+                return new_name
+            idx += 1
+
+    @classmethod
+    def inspect_lnc_upload_names(cls, paths, parent_folder="ncfiles_0"):
+        """Quét trước toàn bộ thư mục/tệp sẽ nạp lên LNC; trả về danh sách mục vượt 31 byte hoặc non-ASCII."""
+        base_parent = cls._normalize_base_parent(parent_folder)
+        avail_root = max(0, cls.MAX_NAME_BYTES - len(base_parent.encode("utf-8")) - 1)
+        items = []
+        used_roots = set()
+        used_batch_files = set()
+
+        for raw_p in paths:
+            p = Path(raw_p)
+            if not p.exists():
+                continue
+
+            if p.is_dir():
+                root_key = str(p.resolve())
+                root_name = p.name
+                root_bytes = len(root_name.encode("utf-8"))
+                root_ascii = root_name.isascii()
+                root_exceeds = (not root_ascii) or (root_bytes > avail_root)
+
+                if root_exceeds:
+                    sug_root = cls.normalize_folder_name(root_name, max_len=max(1, avail_root)) if avail_root >= 1 else ""
+                    if sug_root:
+                        sug_root = cls._make_unique_name(sug_root, max(1, avail_root), used_roots, is_file=False)
+                    reason = "Chứa dấu tiếng Việt" if not root_ascii else f"{len((base_parent + '/' + root_name).encode('utf-8'))}/31 byte"
+                    items.append({
+                        "kind": "root_folder",
+                        "folder_root": root_key,
+                        "map_key": "ROOT",
+                        "source_path": root_key,
+                        "display_name": root_name,
+                        "parent_prefix": f"{base_parent}/",
+                        "max_len": avail_root,
+                        "current_len": root_bytes,
+                        "suggested": sug_root,
+                        "reason": reason,
+                        "flatten_hint": avail_root < 1,
+                    })
+                    eff_root_name = sug_root
+                else:
+                    used_roots.add(root_name.lower())
+                    eff_root_name = root_name
+
+                eff_root_remote = f"{base_parent}/{eff_root_name}" if eff_root_name else base_parent
+                avail_sub = max(0, cls.MAX_NAME_BYTES - len(eff_root_remote.encode("utf-8")) - 1)
+
+                # Quét thư mục con có chứa tệp
+                seen_dirs = set()
+                used_sub_by_parent = {}
+                used_files_by_dir = {}
+                for f in sorted(p.rglob("*")):
+                    if not f.is_file():
+                        continue
+                    rel_path = str(f.relative_to(p)).replace("\\", "/")
+                    rel_dir = str(f.parent.relative_to(p)).replace("\\", "/") if f.parent != p else ""
+
+                    if rel_dir and rel_dir not in seen_dirs:
+                        seen_dirs.add(rel_dir)
+                        full_sub_remote = f"{eff_root_remote}/{rel_dir}"
+                        sub_bytes = len(rel_dir.encode("utf-8"))
+                        sub_ascii = rel_dir.isascii()
+                        if (not sub_ascii) or (len(full_sub_remote.encode("utf-8")) > cls.MAX_NAME_BYTES):
+                            if avail_sub >= 5:
+                                segs = [s for s in rel_dir.split("/") if s]
+                                sug_segs = []
+                                cur_rem = avail_sub
+                                cur_parent = eff_root_remote
+                                for si, seg in enumerate(segs):
+                                    reserve = (len(segs) - si - 1) * 4
+                                    seg_limit = max(3, cur_rem - reserve)
+                                    used_s = used_sub_by_parent.setdefault(cur_parent.lower(), set())
+                                    short_s = cls.normalize_folder_name(seg, max_len=seg_limit)
+                                    short_s = cls._make_unique_name(short_s, seg_limit, used_s, is_file=False)
+                                    sug_segs.append(short_s)
+                                    cur_parent = f"{cur_parent}/{short_s}"
+                                    cur_rem = max(0, cls.MAX_NAME_BYTES - len(cur_parent.encode("utf-8")) - 1)
+                                    if cur_rem < 3:
+                                        break
+                                sug_sub = "/".join(sug_segs)
+                                flatten_hint = False
+                            else:
+                                sug_sub = ""
+                                flatten_hint = True
+                            reason = "Chứa dấu tiếng Việt" if not sub_ascii else f"{len(full_sub_remote.encode('utf-8'))}/31 byte"
+                            items.append({
+                                "kind": "subfolder",
+                                "folder_root": root_key,
+                                "map_key": f"DIR:{rel_dir}",
+                                "source_path": str(f.parent.resolve()),
+                                "display_name": f"{root_name}/{rel_dir}",
+                                "parent_prefix": f"{eff_root_remote}/",
+                                "max_len": avail_sub,
+                                "current_len": sub_bytes,
+                                "suggested": sug_sub,
+                                "reason": reason,
+                                "flatten_hint": flatten_hint,
+                            })
+
+                    used_set = used_files_by_dir.setdefault(rel_dir.lower(), set())
+                    fn = f.name
+                    fn_bytes = len(fn.encode("utf-8"))
+                    fn_ascii = fn.isascii()
+                    if (not fn_ascii) or (fn_bytes > cls.MAX_NAME_BYTES):
+                        sug_fn = cls.normalize_file_name(fn, max_len=cls.MAX_NAME_BYTES)
+                        sug_fn = cls._make_unique_name(sug_fn, cls.MAX_NAME_BYTES, used_set, is_file=True)
+                        reason = "Chứa dấu tiếng Việt" if not fn_ascii else f"{fn_bytes}/31 byte"
+                        items.append({
+                            "kind": "file",
+                            "folder_root": root_key,
+                            "map_key": f"FILE:{rel_path}",
+                            "source_path": str(f.resolve()),
+                            "display_name": f"{root_name}/{rel_path}" if rel_dir else f"{root_name}/{fn}",
+                            "parent_prefix": "",
+                            "max_len": cls.MAX_NAME_BYTES,
+                            "current_len": fn_bytes,
+                            "suggested": sug_fn,
+                            "reason": reason,
+                            "flatten_hint": False,
+                        })
+                    else:
+                        used_set.add(fn.lower())
+            else:
+                fn = p.name
+                fn_bytes = len(fn.encode("utf-8"))
+                fn_ascii = fn.isascii()
+                if (not fn_ascii) or (fn_bytes > cls.MAX_NAME_BYTES):
+                    sug_fn = cls.normalize_file_name(fn, max_len=cls.MAX_NAME_BYTES)
+                    sug_fn = cls._make_unique_name(sug_fn, cls.MAX_NAME_BYTES, used_batch_files, is_file=True)
+                    reason = "Chứa dấu tiếng Việt" if not fn_ascii else f"{fn_bytes}/31 byte"
+                    items.append({
+                        "kind": "file",
+                        "folder_root": "",
+                        "map_key": f"FILE:{str(p.resolve())}",
+                        "source_path": str(p.resolve()),
+                        "display_name": fn,
+                        "parent_prefix": "",
+                        "max_len": cls.MAX_NAME_BYTES,
+                        "current_len": fn_bytes,
+                        "suggested": sug_fn,
+                        "reason": reason,
+                        "flatten_hint": False,
+                    })
+                else:
+                    used_batch_files.add(fn.lower())
+
+        return items
+
+    @staticmethod
+    def _write_name_map(name_map):
+        """Ghi bảng ánh xạ đổi tên (key\\tvalue) ra file tạm UTF-8 cho LncBridge.exe."""
+        if not name_map:
+            return None
+        import tempfile
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False, suffix=".tsv") as tf:
+            for k, v in name_map.items():
+                clean_k = str(k).replace("\t", " ").replace("\r", "").replace("\n", "")
+                clean_v = str(v).replace("\t", " ").replace("\r", "").replace("\n", "")
+                if clean_k and clean_v:
+                    tf.write(f"{clean_k}\t{clean_v}\n")
+            return tf.name
+
+    @classmethod
     def folder_exceeds_lnc_limit(cls, local_folder_path, parent_folder="ncfiles_0"):
         """Kiểm tra thư mục hoặc thư mục con có vượt giới hạn 31 byte ASCII của scif_dll.dll hay không."""
         src = Path(local_folder_path)
@@ -669,7 +880,7 @@ class LNCClient:
     # --------------------------------------------------------------------------
     # TRUYỀN TẢI TỆP SANG MÁY CNC (NẠP CNC THẬT 100%)
     # --------------------------------------------------------------------------
-    def upload_file(self, local_file_path, sub_folder="ncfiles_0", progress_callback=None, cancel_event=None):
+    def upload_file(self, local_file_path, sub_folder="ncfiles_0", progress_callback=None, cancel_event=None, auto_shorten=False, name_map=None):
         """Nạp tệp G-Code trực tiếp sang máy CNC qua LNC Communication Bridge."""
         if cancel_event and cancel_event.is_set():
             raise InterruptedError("Đã hủy bởi người dùng.")
@@ -684,20 +895,39 @@ class LNCClient:
 
         remote_folder = sub_folder if sub_folder and sub_folder != "/" else "ncfiles_0"
         timeout = max(60, int(total_size / 50000) + 30)
-        ok, data = self._run_bridge(["upload", self.host, remote_folder, str(src.resolve())], timeout=timeout)
+        cmd = ["upload", self.host, remote_folder, str(src.resolve())]
+        if auto_shorten:
+            cmd.append("--auto-shorten")
+        tmp_map = None
+        if name_map:
+            eff_map = dict(name_map)
+            file_key = f"FILE:{str(src.resolve())}"
+            if file_key in eff_map and "FILE" not in eff_map:
+                eff_map["FILE"] = eff_map[file_key]
+            tmp_map = self._write_name_map(eff_map)
+            if tmp_map:
+                cmd.append(f"--name-map={tmp_map}")
+        try:
+            ok, data = self._run_bridge(cmd, timeout=timeout)
+        finally:
+            if tmp_map:
+                try:
+                    os.remove(tmp_map)
+                except Exception:
+                    pass
 
         if ok:
             if progress_callback:
                 progress_callback(total_size, total_size, src.name)
             remote_name = data.get("remote_name", src.name)
             if data.get("renamed") and remote_name != src.name:
-                return True, f"Đã nạp '{src.name}' (rút gọn chuẩn LNC -> '{remote_name}', {total_size:,} B) sang máy CNC!"
+                return True, f"Đã nạp '{src.name}' (đổi tên chuẩn LNC -> '{remote_name}', {total_size:,} B) sang máy CNC!"
             return True, f"Đã nạp tệp '{src.name}' ({total_size:,} B) sang máy CNC thành công!"
         else:
             err = data.get("error", "Lỗi truyền tệp sang CNC")
             return False, f"Không thể nạp '{src.name}' sang CNC: {err}"
 
-    def upload_folder(self, local_folder_path, parent_folder="ncfiles_0", progress_callback=None, cancel_event=None):
+    def upload_folder(self, local_folder_path, parent_folder="ncfiles_0", progress_callback=None, cancel_event=None, auto_shorten=False, name_map=None):
         """Truyền toàn bộ thư mục sang máy CNC trong MỘT phiên kết nối liên tục (tránh quá tải socket CNC)."""
         src_folder = Path(local_folder_path)
         if not src_folder.exists() or not src_folder.is_dir():
@@ -724,12 +954,25 @@ class LNCClient:
 
         total_bytes_est = sum(f.stat().st_size for f in all_files)
         timeout = max(90, total_files * 8 + int(total_bytes_est / 50000))
-        ok, res = self._run_bridge_stream(
-            ["upload_folder", self.host, remote_dest_dir, str(src_folder.resolve())],
-            line_callback=_on_prog,
-            cancel_event=cancel_event,
-            timeout=timeout
-        )
+        cmd = ["upload_folder", self.host, remote_dest_dir, str(src_folder.resolve())]
+        if auto_shorten:
+            cmd.append("--auto-shorten")
+        tmp_map = self._write_name_map(name_map) if name_map else None
+        if tmp_map:
+            cmd.append(f"--name-map={tmp_map}")
+        try:
+            ok, res = self._run_bridge_stream(
+                cmd,
+                line_callback=_on_prog,
+                cancel_event=cancel_event,
+                timeout=timeout
+            )
+        finally:
+            if tmp_map:
+                try:
+                    os.remove(tmp_map)
+                except Exception:
+                    pass
 
         uploaded = res.get("uploaded", 0)
         tot = res.get("total", total_files)
@@ -739,7 +982,7 @@ class LNCClient:
         if ok and failed == 0 and uploaded == tot:
             remote_used = res.get("remote_folder", remote_dest_dir).replace("ncfiles_0/", "")
             renamed_cnt = res.get("renamed_count", 0)
-            note = f" [Đích CNC: '/{remote_used}', đổi tên {renamed_cnt} tệp >31 ký tự]" if renamed_cnt > 0 else ""
+            note = f" [Đích CNC: '/{remote_used}', rút gọn/đổi tên {renamed_cnt} mục]" if (renamed_cnt > 0 or remote_used != src_folder.name) else ""
             return True, f"Đã nạp thành công toàn bộ thư mục '{src_folder.name}' ({uploaded}/{tot} tệp, {bytes_sent:,} B) sang máy CNC!{note}"
         else:
             err = res.get("error", "Lỗi không xác định khi truyền thư mục")
@@ -749,7 +992,7 @@ class LNCClient:
                 return False, f"Thư mục '{src_folder.name}' chưa gửi hết ({uploaded}/{tot} tệp, {failed} tệp lỗi): {err}"
             return False, f"Không thể nạp thư mục '{src_folder.name}': {err}"
 
-    def upload_files_batch(self, file_paths, remote_folder="ncfiles_0", progress_callback=None, cancel_event=None):
+    def upload_files_batch(self, file_paths, remote_folder="ncfiles_0", progress_callback=None, cancel_event=None, auto_shorten=False, name_map=None):
         """Nạp danh sách nhiều tệp trong MỘT phiên kết nối liên tục duy nhất."""
         valid_paths = [Path(p).resolve() for p in file_paths if Path(p).exists() and Path(p).is_file()]
         if not valid_paths:
@@ -773,9 +1016,15 @@ class LNCClient:
 
         total_bytes_est = sum(p.stat().st_size for p in valid_paths)
         timeout = max(90, total_files * 8 + int(total_bytes_est / 50000))
+        cmd = ["upload_batch", self.host, target_folder, tmp_list]
+        if auto_shorten:
+            cmd.append("--auto-shorten")
+        tmp_map = self._write_name_map(name_map) if name_map else None
+        if tmp_map:
+            cmd.append(f"--name-map={tmp_map}")
         try:
             ok, res = self._run_bridge_stream(
-                ["upload_batch", self.host, target_folder, tmp_list],
+                cmd,
                 line_callback=_on_prog,
                 cancel_event=cancel_event,
                 timeout=timeout
@@ -787,7 +1036,7 @@ class LNCClient:
 
             if ok and failed == 0 and uploaded == tot:
                 renamed_cnt = res.get("renamed_count", 0)
-                note = f" (tự rút gọn {renamed_cnt} tên >31 ký tự)" if renamed_cnt > 0 else ""
+                note = f" (đổi tên/rút gọn {renamed_cnt} tệp >31 ký tự)" if renamed_cnt > 0 else ""
                 return True, f"Đã nạp thành công {uploaded}/{tot} tệp ({bytes_sent:,} B) sang máy CNC!{note}"
             else:
                 err = res.get("error", "Lỗi truyền danh sách tệp")
@@ -799,3 +1048,8 @@ class LNCClient:
                 os.remove(tmp_list)
             except Exception:
                 pass
+            if tmp_map:
+                try:
+                    os.remove(tmp_map)
+                except Exception:
+                    pass

@@ -19,7 +19,7 @@ except ImportError:
     ImageTk = None
     HAS_PIL = False
 
-APP_VERSION = "v1.05"
+APP_VERSION = "v1.06"
 DEFAULT_CNC_HOST = "192.168.1.145"
 
 # ==============================================================================

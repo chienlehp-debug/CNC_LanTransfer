@@ -34,7 +34,7 @@ def configure_windows():
 
         # 2. Đăng ký AppUserModelID để Windows Taskbar hiển thị chuẩn Icon Logo riêng biệt
         try:
-            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("clvdesign.cnclantransfer.1.05")
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("clvdesign.cnclantransfer.1.06")
         except Exception:
             pass
 

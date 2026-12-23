@@ -35,6 +35,8 @@ class TransferEngine:
     def __init__(self, config_manager):
         self.config_manager = config_manager
         self.queue = Queue()
+        self._item_options = {}
+        self._batch_file_options = {}
         self.is_running = False
         self.cancel_event = threading.Event()
         self.current_thread = None
@@ -67,12 +69,20 @@ class TransferEngine:
         self._trigger_worker()
         return True, f"Đã thêm vào hàng đợi: {p.name}"
 
-    def enqueue_items(self, path_list):
-        """Đưa danh sách nhiều file/thư mục vào hàng đợi."""
+    def enqueue_items(self, path_list, auto_shorten=False, folder_name_maps=None, file_name_map=None):
+        """Đưa danh sách nhiều file/thư mục vào hàng đợi kèm tùy chọn rút gọn/đổi tên đã duyệt."""
         added = 0
+        folder_name_maps = folder_name_maps or {}
+        if file_name_map:
+            self._batch_file_options.update(file_name_map)
         for path in path_list:
             p = Path(path)
             if p.exists():
+                key = str(p.resolve())
+                self._item_options[key] = {
+                    "auto_shorten": bool(auto_shorten),
+                    "name_map": dict(folder_name_maps.get(key, {})) if p.is_dir() else None,
+                }
                 self.queue.put(p)
                 added += 1
         if added > 0:
@@ -178,42 +188,84 @@ class TransferEngine:
 
             try:
                 remote_folder = machine.get("remote_folder", "/")
+                item_opts = self._item_options.pop(str(item_path.resolve()), {})
+                auto_shorten = bool(item_opts.get("auto_shorten", False))
+                folder_nmap = item_opts.get("name_map")
                 if protocol in ["lnc", "lnc_comm", "lnc controller"]:
                     client = LNCClient(host=machine.get("host", "192.168.1.145"))
                     if is_folder:
-                        exceeds, reason = LNCClient.folder_exceeds_lnc_limit(item_path, remote_folder)
-                        if exceeds:
-                            success, msg = self._try_ftp_folder_fallback(machine, item_path, remote_folder, reason)
-                        else:
-                            def lnc_folder_cb(idx, total, filename, *args):
-                                pct = int((idx / max(total, 1)) * 100)
-                                if self.on_progress:
-                                    self.on_progress(pct, f"[{idx}/{total}] Đang truyền thư mục: {filename}")
+                        def lnc_folder_cb(idx, total, filename, *args):
+                            pct = int((idx / max(total, 1)) * 100)
+                            if self.on_progress:
+                                self.on_progress(pct, f"[{idx}/{total}] Đang truyền thư mục: {filename}")
 
-                            # LncBridge upload_folder tu dong kiem tra & don sach thu muc dich neu da ton tai trong cung 1 phien
+                        if auto_shorten or folder_nmap:
+                            # Người dùng đã duyệt rút gọn / tự chỉnh tên -> nạp thẳng qua LNC 5555 (không kẹt FTP)
                             success, msg = client.upload_folder(
-                                item_path, parent_folder=remote_folder, progress_callback=lnc_folder_cb, cancel_event=self.cancel_event
+                                item_path,
+                                parent_folder=remote_folder,
+                                progress_callback=lnc_folder_cb,
+                                cancel_event=self.cancel_event,
+                                auto_shorten=auto_shorten,
+                                name_map=folder_nmap,
                             )
-                            if not success and ("PATH_TOO_LONG" in msg or "s1=30, s2=15" in msg):
-                                success, msg = self._try_ftp_folder_fallback(machine, item_path, remote_folder, msg)
-                            elif not success and self._should_retry_conn(msg):
+                            if not success and self._should_retry_conn(msg):
                                 time.sleep(1.2)
+                                success, msg = client.upload_folder(
+                                    item_path,
+                                    parent_folder=remote_folder,
+                                    progress_callback=lnc_folder_cb,
+                                    cancel_event=self.cancel_event,
+                                    auto_shorten=auto_shorten,
+                                    name_map=folder_nmap,
+                                )
+                        else:
+                            exceeds, reason = LNCClient.folder_exceeds_lnc_limit(item_path, remote_folder)
+                            if exceeds:
+                                success, msg = self._try_ftp_folder_fallback(machine, item_path, remote_folder, reason)
+                            else:
+                                # LncBridge upload_folder tu dong kiem tra & don sach thu muc dich neu da ton tai trong cung 1 phien
                                 success, msg = client.upload_folder(
                                     item_path, parent_folder=remote_folder, progress_callback=lnc_folder_cb, cancel_event=self.cancel_event
                                 )
+                                if not success and ("PATH_TOO_LONG" in msg or "s1=30, s2=15" in msg):
+                                    success, msg = self._try_ftp_folder_fallback(machine, item_path, remote_folder, msg)
+                                elif not success and self._should_retry_conn(msg):
+                                    time.sleep(1.2)
+                                    success, msg = client.upload_folder(
+                                        item_path, parent_folder=remote_folder, progress_callback=lnc_folder_cb, cancel_event=self.cancel_event
+                                    )
                     elif len(batch_files) > 1:
                         def lnc_batch_cb(idx, tot, fn):
                             pct = int((idx / max(tot, 1)) * 100)
                             if self.on_progress:
                                 self.on_progress(pct, f"[{idx}/{tot}] Đang nạp tệp: {fn}")
 
+                        batch_nmap = {}
+                        for bf in batch_files:
+                            bkey = str(bf.resolve())
+                            self._item_options.pop(bkey, None)
+                            fkey = f"FILE:{bkey}"
+                            if fkey in self._batch_file_options:
+                                batch_nmap[fkey] = self._batch_file_options.pop(fkey)
+
                         success, msg = client.upload_files_batch(
-                            batch_files, remote_folder=remote_folder, progress_callback=lnc_batch_cb, cancel_event=self.cancel_event
+                            batch_files,
+                            remote_folder=remote_folder,
+                            progress_callback=lnc_batch_cb,
+                            cancel_event=self.cancel_event,
+                            auto_shorten=auto_shorten,
+                            name_map=batch_nmap or None,
                         )
                         if not success and self._should_retry_conn(msg):
                             time.sleep(1.2)
                             success, msg = client.upload_files_batch(
-                                batch_files, remote_folder=remote_folder, progress_callback=lnc_batch_cb, cancel_event=self.cancel_event
+                                batch_files,
+                                remote_folder=remote_folder,
+                                progress_callback=lnc_batch_cb,
+                                cancel_event=self.cancel_event,
+                                auto_shorten=auto_shorten,
+                                name_map=batch_nmap or None,
                             )
                     else:
                         def lnc_file_cb(sent, total_f, filename):
@@ -221,13 +273,26 @@ class TransferEngine:
                             if self.on_progress:
                                 self.on_progress(pct, f"Đang gửi {filename} ({pct}%)")
 
+                        fkey = f"FILE:{str(item_path.resolve())}"
+                        single_nmap = {fkey: self._batch_file_options.pop(fkey)} if fkey in self._batch_file_options else None
+
                         success, msg = client.upload_file(
-                            item_path, sub_folder=remote_folder, progress_callback=lnc_file_cb, cancel_event=self.cancel_event
+                            item_path,
+                            sub_folder=remote_folder,
+                            progress_callback=lnc_file_cb,
+                            cancel_event=self.cancel_event,
+                            auto_shorten=auto_shorten,
+                            name_map=single_nmap,
                         )
                         if not success and self._should_retry_conn(msg):
                             time.sleep(1.2)
                             success, msg = client.upload_file(
-                                item_path, sub_folder=remote_folder, progress_callback=lnc_file_cb, cancel_event=self.cancel_event
+                                item_path,
+                                sub_folder=remote_folder,
+                                progress_callback=lnc_file_cb,
+                                cancel_event=self.cancel_event,
+                                auto_shorten=auto_shorten,
+                                name_map=single_nmap,
                             )
 
                 elif protocol == "ftp":

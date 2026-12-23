@@ -6,7 +6,7 @@
 ---
 
 ## 📑 MỤC LỤC TRA CỨU NHANH
-- **[LL-LNC-01]** `[CẤP A — CODE-LOCKED]` Giới hạn cứng `31 byte` ASCII của `scif_dll.dll` (Rút gọn **tệp**, giữ nguyên tên **thư mục** + fallback FTP `2100/21`)
+- **[LL-LNC-01]** `[CẤP A — CODE-LOCKED]` Giới hạn cứng `31 byte` ASCII của `scif_dll.dll` (Cảnh báo trước khi nạp + Hộp thoại sửa tên / tự rút gọn qua LNC `5555`)
 - **[LL-LNC-02]** `[CẤP A — CODE-LOCKED]` Lỗi `CreateFileA` (`s2=11`) với đường dẫn PC có dấu tiếng Việt / đường dẫn dài
 - **[LL-LNC-03]** `[CẤP A — CODE-LOCKED]` Chống báo `"Hoàn thành nạp"` giả & Kiểm định mã `s2 == 2` của `EnsureRemoteDir`
 - **[LL-LNC-04]** `[CẤP C — CHECKLIST]` Quy trình Debug Driver phần cứng LNC & Bắt buộc đóng gói đồng bộ `.exe` sau khi sửa code
@@ -18,9 +18,10 @@
 - **Nguyên nhân gốc rễ:** Vùng nhớ đệm trong `scif_dll.dll` (offset `0x8e99..0x8eb9` = `32 bytes` tính cả ký tự kết thúc `null`) giới hạn cứng **`31 ký tự ASCII`**:
   - `scif_FtpUploadFile2`: `remoteFileName` tối đa **`31` byte ASCII**.
   - `scif_FtpMakeDir`: `dirPath` (bao gồm tiền tố `ncfiles_0/` dài `10` ký tự) tối đa **`31` byte ASCII** $\Rightarrow$ tên thư mục gốc tại `ncfiles_0/` tối đa **`21` ký tự** (`10 + 21 = 31`).
-- **Chốt chặn bắt buộc (đồng bộ `v1.05`):**
-  1. **Tệp (`.nc`):** Tự động chuyển tiếng Việt không dấu ASCII + rút gọn thông minh giữ đầu/đuôi và bảo toàn phần mở rộng `.nc` (`≤ 31` byte), kèm bộ đếm chống trùng tên khi truyền lô nhiều tệp (`NormalizeLncFileName`).
-  2. **Thư mục (gốc & thư mục con):** **KHÔNG tự động rút gọn tên.** `LncBridge.cs` và `LNCClient.folder_exceeds_lnc_limit()` kiểm tra nghiêm ngặt non-ASCII hoặc `> 31` byte (trả mã `PATH_TOO_LONG`). Khi vượt giới hạn, `TransferEngine._try_ftp_folder_fallback()` tự động chuyển sang **FTP (cổng `2100` / `21`)** để nạp nguyên tên thư mục gốc.
+- **Chốt chặn bắt buộc (đồng bộ `v1.06`):**
+  1. **Mặc định an toàn:** Khi gọi `LncBridge.exe upload_folder` không kèm cờ, `LncBridge.cs` vẫn kiểm tra nghiêm ngặt non-ASCII hoặc `> 31` byte và trả mã `PATH_TOO_LONG` (không âm thầm đổi tên thư mục).
+  2. **Luồng GUI `v1.06` (Phương án B — dùng ngay LNC cổng `5555`):** Trước khi nạp, `LNCClient.inspect_lnc_upload_names()` quét toàn bộ thư mục gốc, thư mục con và tệp. Nếu có mục vượt `31` byte ASCII hoặc chứa dấu tiếng Việt, mở hộp thoại cảnh báo cho phép **chỉnh sửa trực tiếp tên đích trên CNC** (không đổi tên tệp gốc trên PC), nhấn **`Rút gọn & Chuyển`** (gửi kèm `--auto-shorten` + `--name-map=<tmp.tsv>` thẳng qua LNC `5555`, không kẹt ở FTP `2100/21`) hoặc **`Tạm dừng / Hủy`**.
+  3. **Ghi chú máy Rio 2 (`192.168.1.145`):** Cổng `21` đóng (`WinError 10061`), cổng `2100` mở (`vsFTPd 2.0.6`) nhưng từ chối `1111/1111` (`530 Login incorrect.`), cổng `5555` (LNC) hoạt động ổn định. Khi đổi `Hệ ĐK` trên thanh công cụ, `_on_proto_change()` bắt buộc ngắt phiên cũ để tránh báo `"● Đã kết nối"` giả.
 
 ---
 

@@ -62,6 +62,7 @@ class CNCApp:
 
         # Trạng thái kết nối & xem trước
         self.is_connected = False
+        self._connected_proto = None
         self.preview_visible = True
         self._is_startup = True
         self._upload_results = []
@@ -500,6 +501,11 @@ class CNCApp:
         T.RoundedButton(
             pc_btn_row, text="Chọn tất cả", font=T.FONT_SM_BOLD, padx=9, pady=4, radius=6,
             command=lambda: self._select_all_tree(self.pc_tree), **self._btn_kwargs("secondary")
+        ).pack(side="left", padx=(0, 5))
+
+        T.RoundedButton(
+            pc_btn_row, text="Đổi tên", font=T.FONT_SM_BOLD, padx=9, pady=4, radius=6,
+            command=self._rename_selected_pc, **self._btn_kwargs("secondary")
         ).pack(side="left", padx=(0, 5))
 
         T.RoundedButton(
@@ -1204,7 +1210,7 @@ class CNCApp:
             if it["is_folder"]:
                 exceeds, _ = LNCClient.folder_exceeds_lnc_limit(it["path"], remote_cur)
                 tag_tuple = ("warn_len",) if exceeds else ()
-                suffix = " [FTP >21]" if exceeds else ""
+                suffix = " [>21 LNC]" if exceeds else ""
                 name_display = f"📂 {it['name']}{suffix}"
                 size_display = "<DIR>"
             else:
@@ -1221,6 +1227,378 @@ class CNCApp:
 
         self.pc_count_lbl.config(text=f"{len(items)} mục")
         self._log(f"Đã cập nhật danh sách máy tính ({len(items)} tệp/thư mục).")
+
+    def _rename_selected_pc(self):
+        """Đổi tên 1 tệp hoặc thư mục trực tiếp trên máy tính (kèm bộ đếm chuẩn LNC)."""
+        raw_sel = [x for x in self.pc_tree.selection() if x != "__UP_PC__"]
+        if len(raw_sel) != 1:
+            messagebox.showwarning("Chọn 1 mục", "Vui lòng chọn đúng 1 tệp hoặc thư mục bên bảng PC để đổi tên.")
+            return
+        src = Path(raw_sel[0])
+        if not src.exists():
+            messagebox.showwarning("Không tìm thấy", f"Đường dẫn không còn tồn tại:\n{src}")
+            self._refresh_pc_files()
+            return
+
+        is_dir = src.is_dir()
+        remote_cur = self.cnc_dir_var.get().strip() or "/"
+        base_parent = LNCClient._normalize_base_parent(remote_cur)
+        max_len = max(1, LNCClient.MAX_NAME_BYTES - len(base_parent.encode("utf-8")) - 1) if is_dir else LNCClient.MAX_NAME_BYTES
+        suggested = LNCClient.normalize_folder_name(src.name, max_len=max_len) if is_dir else LNCClient.normalize_file_name(src.name, max_len=max_len)
+
+        dlg = tk.Toplevel(self.root)
+        dlg.title("Đổi tên tệp / thư mục")
+        dlg.configure(bg=T.BG)
+        dlg.transient(self.root)
+        dlg.grab_set()
+        dlg.resizable(False, False)
+
+        card = tk.Frame(dlg, bg=T.SURFACE, highlightbackground=T.BORDER, highlightthickness=1, padx=18, pady=16)
+        card.pack(fill="both", expand=True, padx=10, pady=10)
+
+        kind_lbl = "THƯ MỤC" if is_dir else "TỆP"
+        tk.Label(card, text=f"ĐỔI TÊN {kind_lbl} TRÊN MÁY TÍNH (PC)", font=T.FONT_TITLE, bg=T.SURFACE, fg=T.TEXT).pack(anchor="w")
+        tk.Label(card, text=f"Tên gốc: {src.name}", font=T.FONT_SM, bg=T.SURFACE, fg=T.TEXT_MUTED, wraplength=440, justify="left").pack(anchor="w", pady=(4, 10))
+
+        name_var = tk.StringVar(value=src.name)
+        entry = tk.Entry(
+            card, textvariable=name_var, font=T.FONT_MONO, width=48,
+            bg=T.SURFACE_2, fg=T.TEXT, insertbackground=T.TEXT,
+            relief="flat", highlightbackground=T.BORDER, highlightcolor=T.RED, highlightthickness=1
+        )
+        entry.pack(fill="x", ipady=5)
+
+        info_var = tk.StringVar()
+        info_lbl = tk.Label(card, textvariable=info_var, font=T.FONT_SM, bg=T.SURFACE, fg=T.AMBER_TEXT)
+        info_lbl.pack(anchor="w", pady=(6, 0))
+
+        def _update_info(*_):
+            val = name_var.get().strip()
+            ok, err = LNCClient.validate_lnc_name(val, max_len=max_len, is_folder=is_dir)
+            blen = len(val.encode("utf-8"))
+            if ok:
+                info_var.set(f"✔ Chuẩn LNC: {blen}/{max_len} byte ASCII")
+                info_lbl.config(fg=T.GREEN_TEXT)
+            else:
+                info_var.set(f"⚠ {err} (hiện tại {blen}/{max_len} byte — vẫn có thể lưu trên PC)")
+                info_lbl.config(fg=T.AMBER_TEXT)
+
+        name_var.trace_add("write", _update_info)
+        _update_info()
+
+        btn_row = tk.Frame(card, bg=T.SURFACE)
+        btn_row.pack(fill="x", pady=(14, 0))
+
+        def _apply_suggest():
+            name_var.set(suggested)
+            entry.focus_set()
+            entry.icursor("end")
+
+        def _do_rename():
+            new_name = name_var.get().strip()
+            if not new_name:
+                messagebox.showwarning("Tên trống", "Vui lòng nhập tên mới.", parent=dlg)
+                return
+            if any(c in '/\\:*?"<>|' for c in new_name):
+                messagebox.showwarning("Ký tự không hợp lệ", 'Tên không được chứa / \\ : * ? " < > |', parent=dlg)
+                return
+            if new_name == src.name:
+                dlg.destroy()
+                return
+            dst = src.parent / new_name
+            if dst.exists() and dst.name.lower() != src.name.lower():
+                messagebox.showerror("Trùng tên", f"'{new_name}' đã tồn tại trong thư mục này!", parent=dlg)
+                return
+            try:
+                src.rename(dst)
+                self._log(f"✔ Đã đổi tên trên PC: '{src.name}' → '{new_name}'")
+                dlg.destroy()
+                self._refresh_pc_files()
+                try:
+                    self.pc_tree.selection_set(str(dst))
+                    self.pc_tree.see(str(dst))
+                except Exception:
+                    pass
+            except Exception as e:
+                messagebox.showerror("Lỗi đổi tên", f"Không thể đổi tên:\n{e}", parent=dlg)
+
+        T.RoundedButton(
+            btn_row, text="Rút gọn chuẩn LNC", font=T.FONT_SM_BOLD, padx=10, pady=5, radius=6,
+            command=_apply_suggest, **self._btn_kwargs("secondary")
+        ).pack(side="left")
+
+        T.RoundedButton(
+            btn_row, text="Lưu tên mới", font=T.FONT_SM_BOLD, padx=12, pady=5, radius=6,
+            command=_do_rename, **self._btn_kwargs("primary")
+        ).pack(side="right", padx=(6, 0))
+
+        T.RoundedButton(
+            btn_row, text="Hủy", font=T.FONT_SM_BOLD, padx=10, pady=5, radius=6,
+            command=dlg.destroy, **self._btn_kwargs("secondary")
+        ).pack(side="right")
+
+        dlg.bind("<Return>", lambda e: _do_rename())
+        dlg.bind("<Escape>", lambda e: dlg.destroy())
+        dlg.update_idletasks()
+        x = self.root.winfo_rootx() + max(20, (self.root.winfo_width() - dlg.winfo_width()) // 2)
+        y = self.root.winfo_rooty() + max(20, (self.root.winfo_height() - dlg.winfo_height()) // 2)
+        dlg.geometry(f"+{x}+{y}")
+        entry.focus_set()
+        entry.select_range(0, "end")
+        self.root.wait_window(dlg)
+
+    def _show_long_name_dialog(self, issues):
+        """Hộp thoại cảnh báo & chỉnh sửa tên đích khi có tệp/thư mục vượt 31 byte ASCII của LNC."""
+        result = {"approved": False, "folder_name_maps": {}, "file_name_map": {}}
+        remote_cur = self.cnc_dir_var.get().strip() or "/"
+        base_parent = LNCClient._normalize_base_parent(remote_cur)
+
+        dlg = tk.Toplevel(self.root)
+        dlg.title("Cảnh báo tên dài / có dấu — Chuẩn LNC 31 byte")
+        dlg.configure(bg=T.BG)
+        dlg.transient(self.root)
+        dlg.grab_set()
+        dlg.geometry("920x520")
+        dlg.minsize(760, 380)
+
+        outer = tk.Frame(dlg, bg=T.SURFACE, highlightbackground=T.BORDER_RED, highlightthickness=1, padx=16, pady=14)
+        outer.pack(fill="both", expand=True, padx=10, pady=10)
+
+        # Header cảnh báo
+        hdr = tk.Frame(outer, bg=T.RED_SOFT_BG, highlightbackground=T.BORDER_RED, highlightthickness=1, padx=12, pady=10)
+        hdr.pack(fill="x", pady=(0, 10))
+        tk.Label(
+            hdr,
+            text=f"⚠ Phát hiện {len(issues)} mục vượt giới hạn 31 byte ASCII của máy CNC LNC (cổng 5555)",
+            font=T.FONT_TITLE, bg=T.RED_SOFT_BG, fg=T.AMBER_TEXT, anchor="w"
+        ).pack(fill="x")
+        tk.Label(
+            hdr,
+            text=(
+                "Bạn có thể chỉnh sửa trực tiếp tên đích trên máy CNC ở cột bên phải (không đổi tên tệp gốc trên PC), "
+                "sau đó nhấn 'Rút gọn & Chuyển' — hoặc nhấn 'Tạm dừng' để hủy lượt chuyển này."
+            ),
+            font=T.FONT_SM, bg=T.RED_SOFT_BG, fg=T.TEXT_MUTED, anchor="w", wraplength=860, justify="left"
+        ).pack(fill="x", pady=(4, 0))
+
+        # Tiêu đề cột
+        col_hdr = tk.Frame(outer, bg=T.SURFACE_3, padx=8, pady=6)
+        col_hdr.pack(fill="x")
+        tk.Label(col_hdr, text="Loại", font=T.FONT_SM_BOLD, bg=T.SURFACE_3, fg=T.TEXT, width=11, anchor="w").pack(side="left")
+        tk.Label(col_hdr, text="Tên gốc trên PC", font=T.FONT_SM_BOLD, bg=T.SURFACE_3, fg=T.TEXT, width=38, anchor="w").pack(side="left", padx=(4, 8))
+        tk.Label(col_hdr, text="Tên đích trên CNC (chỉnh sửa trực tiếp)", font=T.FONT_SM_BOLD, bg=T.SURFACE_3, fg=T.TEXT, anchor="w").pack(side="left", fill="x", expand=True)
+        tk.Label(col_hdr, text="Byte", font=T.FONT_SM_BOLD, bg=T.SURFACE_3, fg=T.TEXT, width=9, anchor="e").pack(side="right")
+
+        # Vùng cuộn danh sách
+        list_wrap = tk.Frame(outer, bg=T.SURFACE_2, highlightbackground=T.BORDER, highlightthickness=1)
+        list_wrap.pack(fill="both", expand=True, pady=(0, 8))
+
+        canvas = tk.Canvas(list_wrap, bg=T.SURFACE_2, highlightthickness=0, bd=0)
+        vscroll = ttk.Scrollbar(list_wrap, orient="vertical", command=canvas.yview)
+        rows_frame = tk.Frame(canvas, bg=T.SURFACE_2)
+        rows_win = canvas.create_window((0, 0), window=rows_frame, anchor="nw")
+        canvas.configure(yscrollcommand=vscroll.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        vscroll.pack(side="right", fill="y")
+
+        def _sync_scroll(_=None):
+            canvas.configure(scrollregion=canvas.bbox("all"))
+            canvas.itemconfigure(rows_win, width=canvas.winfo_width())
+
+        rows_frame.bind("<Configure>", _sync_scroll)
+        canvas.bind("<Configure>", _sync_scroll)
+
+        def _on_wheel(event):
+            canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+
+        canvas.bind("<Enter>", lambda e: canvas.bind_all("<MouseWheel>", _on_wheel))
+        canvas.bind("<Leave>", lambda e: canvas.unbind_all("<MouseWheel>"))
+
+        row_entries = []
+        root_vars_by_folder = {}
+
+        for idx, it in enumerate(issues):
+            row_bg = T.SURFACE_2 if idx % 2 == 0 else T.SURFACE
+            rf = tk.Frame(rows_frame, bg=row_bg, padx=8, pady=5)
+            rf.pack(fill="x")
+
+            kind = it["kind"]
+            if kind == "root_folder":
+                badge_txt, badge_fg = "THƯ MỤC", T.AMBER_TEXT
+            elif kind == "subfolder":
+                badge_txt, badge_fg = "TM CON", T.TEAL_TEXT
+            else:
+                badge_txt, badge_fg = "TỆP", T.TEXT_MUTED
+
+            tk.Label(rf, text=badge_txt, font=T.FONT_SM_BOLD, bg=row_bg, fg=badge_fg, width=11, anchor="w").pack(side="left")
+
+            orig_disp = it["display_name"]
+            if len(orig_disp) > 40:
+                orig_disp = orig_disp[:18] + "…" + orig_disp[-20:]
+            tk.Label(rf, text=orig_disp, font=T.FONT_MONO_SM, bg=row_bg, fg=T.TEXT_MUTED, width=38, anchor="w").pack(side="left", padx=(4, 8))
+
+            var = tk.StringVar(value=it["suggested"])
+            if kind == "root_folder":
+                root_vars_by_folder[it["folder_root"]] = var
+
+            ent_state = "disabled" if it.get("flatten_hint") else "normal"
+            ent = tk.Entry(
+                rf, textvariable=var, font=T.FONT_MONO_SM, state=ent_state,
+                bg=T.BG, fg=T.TEXT, insertbackground=T.TEXT, disabledbackground=T.SURFACE_3, disabledforeground=T.TEXT_DIM,
+                relief="flat", highlightbackground=T.BORDER, highlightcolor=T.RED, highlightthickness=1
+            )
+            ent.pack(side="left", fill="x", expand=True, ipady=3, padx=(0, 8))
+
+            count_lbl = tk.Label(rf, text="", font=T.FONT_MONO_SM, bg=row_bg, fg=T.GREEN_TEXT, width=9, anchor="e")
+            count_lbl.pack(side="right")
+
+            row_entries.append({
+                "item": it,
+                "var": var,
+                "entry": ent,
+                "count_lbl": count_lbl,
+            })
+
+        status_var = tk.StringVar(value="Đã điền sẵn tên rút gọn chuẩn ASCII — chỉnh sửa nếu cần rồi nhấn 'Rút gọn & Chuyển'.")
+        status_lbl = tk.Label(outer, textvariable=status_var, font=T.FONT_SM, bg=T.SURFACE, fg=T.TEXT_MUTED, anchor="w")
+        status_lbl.pack(fill="x", pady=(0, 8))
+
+        def _get_effective_max(it):
+            if it["kind"] == "subfolder":
+                froot = it["folder_root"]
+                if froot in root_vars_by_folder:
+                    rname = root_vars_by_folder[froot].get().strip()
+                else:
+                    rname = Path(froot).name
+                eff_root = f"{base_parent}/{rname}"
+                return max(0, LNCClient.MAX_NAME_BYTES - len(eff_root.encode("utf-8")) - 1)
+            return it["max_len"]
+
+        def _validate_all(*_):
+            all_ok = True
+            first_err = ""
+            for re_info in row_entries:
+                it = re_info["item"]
+                max_l = _get_effective_max(it)
+                if it["kind"] == "subfolder":
+                    if max_l < 5:
+                        re_info["entry"].config(state="disabled", highlightbackground=T.BORDER)
+                        re_info["count_lbl"].config(text="gộp tệp", fg=T.AMBER_TEXT)
+                        continue
+                    re_info["entry"].config(state="normal")
+                    val = re_info["var"].get().strip()
+                    if not val:
+                        # Cho phép để trống để tự gộp tiền tố vào tên tệp
+                        re_info["count_lbl"].config(text=f"gộp ({max_l})", fg=T.AMBER_TEXT)
+                        re_info["entry"].config(highlightbackground=T.BORDER)
+                        continue
+                else:
+                    val = re_info["var"].get().strip()
+                is_dir = it["kind"] in ("root_folder", "subfolder")
+                ok, err = LNCClient.validate_lnc_name(val, max_len=max_l, is_folder=is_dir)
+                blen = len(val.encode("utf-8"))
+                re_info["count_lbl"].config(text=f"{blen}/{max_l}", fg=T.GREEN_TEXT if ok else T.ERROR_TEXT)
+                re_info["entry"].config(highlightbackground=T.BORDER if ok else T.ERROR_TEXT)
+                if not ok:
+                    all_ok = False
+                    if not first_err:
+                        first_err = f"{it['display_name']}: {err}"
+            if all_ok:
+                status_var.set("✔ Tất cả tên đích đều hợp lệ chuẩn LNC (ASCII ≤ 31 byte).")
+                status_lbl.config(fg=T.GREEN_TEXT)
+            else:
+                status_var.set(f"⚠ {first_err}")
+                status_lbl.config(fg=T.ERROR_TEXT)
+            return all_ok, first_err
+
+        for re_info in row_entries:
+            re_info["var"].trace_add("write", _validate_all)
+        _validate_all()
+
+        def _reset_defaults():
+            for re_info in row_entries:
+                re_info["var"].set(re_info["item"]["suggested"])
+            _validate_all()
+
+        def _confirm():
+            ok, err = _validate_all()
+            if not ok:
+                messagebox.showwarning("Tên đích chưa hợp lệ", err, parent=dlg)
+                return
+
+            # Chống trùng tên đích sau khi người dùng tự sửa
+            seen_roots = set()
+            seen_files_by_group = {}
+            folder_maps = {}
+            file_map = {}
+
+            for re_info in row_entries:
+                it = re_info["item"]
+                val = re_info["var"].get().strip()
+                kind = it["kind"]
+                if kind == "subfolder" and (_get_effective_max(it) < 5 or not val):
+                    continue
+                if kind == "root_folder":
+                    if val.lower() in seen_roots:
+                        messagebox.showwarning("Trùng tên thư mục", f"Tên thư mục đích '{val}' bị trùng! Vui lòng chỉnh khác nhau.", parent=dlg)
+                        return
+                    seen_roots.add(val.lower())
+                    folder_maps.setdefault(it["folder_root"], {})["ROOT"] = val
+                elif kind == "subfolder":
+                    folder_maps.setdefault(it["folder_root"], {})[it["map_key"]] = val
+                else:
+                    if it["folder_root"]:
+                        rel_dir = str(Path(it["map_key"][5:]).parent).replace("\\", "/")
+                        grp = (it["folder_root"], rel_dir.lower())
+                        s = seen_files_by_group.setdefault(grp, set())
+                        if val.lower() in s:
+                            messagebox.showwarning("Trùng tên tệp", f"Tên tệp đích '{val}' bị trùng trong cùng thư mục! Vui lòng chỉnh khác nhau.", parent=dlg)
+                            return
+                        s.add(val.lower())
+                        folder_maps.setdefault(it["folder_root"], {})[it["map_key"]] = val
+                    else:
+                        s = seen_files_by_group.setdefault(("__BATCH__", ""), set())
+                        if val.lower() in s:
+                            messagebox.showwarning("Trùng tên tệp", f"Tên tệp đích '{val}' bị trùng! Vui lòng chỉnh khác nhau.", parent=dlg)
+                            return
+                        s.add(val.lower())
+                        file_map[it["map_key"]] = val
+
+            result["approved"] = True
+            result["folder_name_maps"] = folder_maps
+            result["file_name_map"] = file_map
+            dlg.destroy()
+
+        def _pause():
+            result["approved"] = False
+            dlg.destroy()
+
+        btn_row = tk.Frame(outer, bg=T.SURFACE)
+        btn_row.pack(fill="x")
+
+        T.RoundedButton(
+            btn_row, text="↺ Rút gọn mặc định", font=T.FONT_SM_BOLD, padx=10, pady=6, radius=6,
+            command=_reset_defaults, **self._btn_kwargs("secondary")
+        ).pack(side="left")
+
+        T.RoundedButton(
+            btn_row, text="✔ Rút gọn & Chuyển", font=T.FONT_SM_BOLD, padx=14, pady=6, radius=6,
+            command=_confirm, **self._btn_kwargs("primary")
+        ).pack(side="right", padx=(8, 0))
+
+        T.RoundedButton(
+            btn_row, text="⏸ Tạm dừng / Hủy", font=T.FONT_SM_BOLD, padx=12, pady=6, radius=6,
+            command=_pause, **self._btn_kwargs("red_outline")
+        ).pack(side="right")
+
+        dlg.protocol("WM_DELETE_WINDOW", _pause)
+        dlg.bind("<Escape>", lambda e: _pause())
+        dlg.update_idletasks()
+        x = self.root.winfo_rootx() + max(20, (self.root.winfo_width() - dlg.winfo_width()) // 2)
+        y = self.root.winfo_rooty() + max(20, (self.root.winfo_height() - dlg.winfo_height()) // 2)
+        dlg.geometry(f"+{x}+{y}")
+        self.root.wait_window(dlg)
+        return result if result["approved"] else None
 
     def _delete_selected_pc(self):
         """Xóa các tệp/thư mục được chọn trên máy tính."""
@@ -1532,13 +1910,47 @@ class CNCApp:
                 existing_cnc.add(clean)
 
         proto = self._get_protocol_key()
+        paths = [Path(item_path) for item_path in selected if Path(item_path).exists()]
+        if not paths:
+            messagebox.showwarning("Không tìm thấy tệp", "Các tệp/thư mục đã chọn không còn tồn tại trên máy tính!")
+            return
+
+        # Phương án B: Quét trước tên dài / có dấu khi nạp qua LNC (5555) -> cảnh báo + cho chỉnh sửa tên đích
+        approved_auto_shorten = False
+        folder_name_maps = {}
+        file_name_map = {}
+        remote_dir = self.cnc_dir_var.get().strip() or "/"
+        if proto in ("lnc", "auto"):
+            issues = LNCClient.inspect_lnc_upload_names(paths, parent_folder=remote_dir)
+            if issues:
+                choice = self._show_long_name_dialog(issues)
+                if choice is None:
+                    self._log("⏸ Đã tạm dừng nạp tệp (có tệp/thư mục vượt giới hạn 31 byte ASCII của LNC).")
+                    self.prog_label.config(text="⏸ Đã tạm dừng do tên quá dài / có dấu.", fg=T.AMBER_TEXT)
+                    return
+                approved_auto_shorten = True
+                folder_name_maps = choice.get("folder_name_maps", {})
+                file_name_map = choice.get("file_name_map", {})
+
+        # Kiểm tra trùng tên với tệp/thư mục đang có trên CNC (dùng tên đích thực tế sau khi duyệt)
+        existing_cnc = set()
+        for item_id in self.cnc_tree.get_children():
+            if item_id != "__UP_CNC__":
+                clean = item_id.strip().lstrip("/")
+                existing_cnc.add(clean.lower())
+                existing_cnc.add(clean)
+
         conflicts = []
-        for p_str in selected:
-            p_obj = Path(p_str)
+        for p_obj in paths:
             cands = [p_obj.name, p_obj.name.lower()]
-            if proto in ("lnc", "auto") and not p_obj.is_dir():
-                norm_n = LNCClient.normalize_file_name(p_obj.name)
-                cands.extend([norm_n, norm_n.lower()])
+            if proto in ("lnc", "auto"):
+                if p_obj.is_dir():
+                    r_map = folder_name_maps.get(str(p_obj.resolve()), {})
+                    eff = r_map.get("ROOT", p_obj.name)
+                    cands.extend([eff, eff.lower()])
+                else:
+                    eff = file_name_map.get(f"FILE:{str(p_obj.resolve())}", LNCClient.normalize_file_name(p_obj.name))
+                    cands.extend([eff, eff.lower()])
             if any(c in existing_cnc for c in cands):
                 conflicts.append(p_obj.name)
 
@@ -1546,7 +1958,6 @@ class CNCApp:
             conflict_names = ", ".join(conflicts[:5])
             if len(conflicts) > 5:
                 conflict_names += f" và {len(conflicts) - 5} mục khác..."
-            remote_dir = self.cnc_dir_var.get().strip() or "/"
             msg = (
                 f"⚠️ CẢNH BÁO TRÙNG TÊN TRÊN MÁY CNC:\n\n"
                 f"Thư mục '{remote_dir}' trên máy CNC đã có sẵn các mục trùng tên:\n"
@@ -1562,13 +1973,17 @@ class CNCApp:
         self._save_machine_from_ui()
         ip = self.ip_var.get().strip() or T.DEFAULT_CNC_HOST
         self._upload_results = []
-        self._log(f"Bắt đầu nạp {len(selected)} mục từ PC sang Máy CNC ({ip})...")
+        self._log(f"Bắt đầu nạp {len(paths)} mục từ PC sang Máy CNC ({ip})...")
         self.btn_upload_cnc.config(state="disabled")
 
         # Đưa TẤT CẢ mục vào hàng đợi TRƯỚC, rồi trigger worker 1 lần duy nhất
         # (tránh race condition khi worker kết thúc trước khi enqueue hết)
-        paths = [Path(item_path) for item_path in selected if Path(item_path).exists()]
-        added = self.engine.enqueue_items(paths)
+        added = self.engine.enqueue_items(
+            paths,
+            auto_shorten=approved_auto_shorten,
+            folder_name_maps=folder_name_maps,
+            file_name_map=file_name_map,
+        )
         if added == 0:
             self.btn_upload_cnc.config(state="normal")
             messagebox.showwarning("Không tìm thấy tệp", "Các tệp/thư mục đã chọn không còn tồn tại trên máy tính!")
@@ -2381,11 +2796,26 @@ class CNCApp:
             self.port_var.set("5555")
             self.cnc_dir_var.set("/")
         elif proto == "ftp":
-            self.port_var.set("21")
+            self.port_var.set("2100")
             self.cnc_dir_var.set("/")
         else:
             self.port_var.set("445")
             self.cnc_dir_var.set("GCode")
+
+        # Chống báo 'Đã kết nối' giả khi người dùng đổi Hệ ĐK sang giao thức khác
+        if self.is_connected and self._connected_proto and proto != self._connected_proto:
+            self.is_connected = False
+            self._connected_proto = None
+            self.status_badge.config(text="● Chưa kết nối (đã đổi hệ ĐK)", fg=T.AMBER_TEXT)
+            self.btn_disconnect.config(state="disabled")
+            self.btn_ping.config(state="normal", text="⚡ Kết Nối")
+            self.btn_upload_cnc.config(state="disabled")
+            self.btn_download_pc.config(state="disabled")
+            for item in self.cnc_tree.get_children():
+                self.cnc_tree.delete(item)
+            self.cnc_count_lbl.config(text="0 mục (Cần kết nối lại)")
+            self._log(f"Đã đổi hệ điều khiển sang '{self.proto_display_var.get()}'. Vui lòng nhấn 'Kết Nối' lại.")
+        self._refresh_pc_files()
 
     def _check_connection(self):
         machine = self._save_machine_from_ui()
@@ -2491,6 +2921,7 @@ class CNCApp:
             def update_ui():
                 if success:
                     self.is_connected = True
+                    self._connected_proto = proto
                     self.status_badge.config(text=f"● Đã kết nối: {name} ({ip})", fg=T.GREEN_TEXT)
                     self.btn_ping.config(state="disabled")
                     self.btn_disconnect.config(state="normal")
@@ -2503,6 +2934,7 @@ class CNCApp:
                     self._refresh_cnc_files()
                 else:
                     self.is_connected = False
+                    self._connected_proto = None
                     self.status_badge.config(text=f"● Mất kết nối: {name} ({ip})", fg=T.ERROR_TEXT)
                     self.btn_ping.config(state="normal")
                     self.btn_disconnect.config(state="disabled")
@@ -2524,6 +2956,7 @@ class CNCApp:
         name = self.machine_name_var.get().strip() or "Máy CNC"
         ip = self.ip_var.get().strip() or T.DEFAULT_CNC_HOST
         self.is_connected = False
+        self._connected_proto = None
         self.status_badge.config(text=f"● Đã ngắt kết nối: {name}", fg=T.ERROR_TEXT)
         self.btn_disconnect.config(state="disabled")
         self.btn_ping.config(state="normal", text="⚡ Kết Nối")
