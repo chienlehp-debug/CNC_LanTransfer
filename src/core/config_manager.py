@@ -16,6 +16,11 @@ def get_app_dir():
 
 DEFAULT_CONFIG_PATH = get_app_dir() / "config" / "cnc_machines.json"
 
+DEFAULT_THICKNESS_KEYWORDS = [
+    {"keyword": "17.5MM", "thickness": 17.0},
+    {"keyword": "6.5MM", "thickness": 6.0},
+]
+
 DEFAULT_CONFIG_DATA = {
     "default_machine": "cnc_01",
     "machines": [
@@ -39,7 +44,9 @@ DEFAULT_CONFIG_DATA = {
         "theme": "dark",
         "language": "vi",
         "preserve_folder_structure": True,
-        "last_pc_dir": ""
+        "last_pc_dir": "",
+        "thickness_keywords": list(DEFAULT_THICKNESS_KEYWORDS),
+        "default_thickness": None
     }
 }
 
@@ -147,4 +154,70 @@ class ConfigManager:
         s = str(dir_path)
         if self.get_last_pc_dir() != s:
             self.update_settings({"last_pc_dir": s})
+
+    def get_thickness_keywords(self):
+        """Lấy danh sách quy tắc nhận diện độ dày ván theo từ khóa trong tên file."""
+        settings = self.get_settings()
+        if "thickness_keywords" not in settings:
+            return [dict(item) for item in DEFAULT_THICKNESS_KEYWORDS]
+        raw = settings.get("thickness_keywords", [])
+        if not isinstance(raw, list):
+            return [dict(item) for item in DEFAULT_THICKNESS_KEYWORDS]
+        cleaned = []
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            kw = str(item.get("keyword", "")).strip()
+            try:
+                thk = float(str(item.get("thickness", "")).replace(",", "."))
+            except (TypeError, ValueError):
+                continue
+            if kw and 0.5 <= thk <= 100.0:
+                cleaned.append({"keyword": kw, "thickness": thk})
+        return cleaned
+
+    def get_default_thickness(self):
+        """Lấy độ dày mặc định khi tên file không khớp bất kỳ keyword nào (None = tự dò)."""
+        val = self.get_settings().get("default_thickness")
+        if val is None or str(val).strip() == "":
+            return None
+        try:
+            f = float(str(val).replace(",", "."))
+            return f if 0.5 <= f <= 100.0 else None
+        except (TypeError, ValueError):
+            return None
+
+    def set_default_thickness(self, val):
+        """Lưu độ dày mặc định khi không khớp keyword (truyền None/rỗng để tắt)."""
+        parsed = None
+        if val is not None and str(val).strip() != "":
+            f = float(str(val).replace(",", "."))
+            if 0.5 <= f <= 100.0:
+                parsed = f
+        self.update_settings({"default_thickness": parsed})
+        return parsed
+
+    def set_thickness_keywords(self, rules):
+        """Lưu danh sách quy tắc nhận diện độ dày ván theo từ khóa (chuẩn hóa & loại trùng)."""
+        normalized = []
+        seen = set()
+        for item in rules or []:
+            if not isinstance(item, dict):
+                continue
+            kw = str(item.get("keyword", "")).strip()
+            if not kw:
+                continue
+            try:
+                thk = float(str(item.get("thickness", "")).replace(",", "."))
+            except (TypeError, ValueError):
+                continue
+            if not (0.5 <= thk <= 100.0):
+                continue
+            key_low = kw.lower()
+            if key_low in seen:
+                continue
+            seen.add(key_low)
+            normalized.append({"keyword": kw, "thickness": thk})
+        self.update_settings({"thickness_keywords": normalized})
+        return normalized
 

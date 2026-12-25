@@ -14,6 +14,7 @@ import hashlib
 import math
 import re
 import time
+import unicodedata
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -48,7 +49,65 @@ COLOR_END = "#EF4444"            # Điểm kết thúc
 
 class GCodeParser:
     DANGER_CODES = ("CUT_ABOVE_BOARD", "CUT_ABOVE_THICKNESS", "CUT_TOO_DEEP")
+    CUSTOM_THICKNESS_KEYWORDS: list[dict[str, Any]] = []
+    DEFAULT_FALLBACK_THICKNESS: Optional[float] = None
     _RE_COORD = re.compile(r'([XYZIJRFGTxyzijrfgt])\s*(-?\d+(?:\.\d*)?)')
+
+    @classmethod
+    def set_default_thickness(cls, val):
+        """Đặt độ dày mặc định khi tên file không khớp bất kỳ keyword nào (None = tự dò)."""
+        if val is None or str(val).strip() == "":
+            cls.DEFAULT_FALLBACK_THICKNESS = None
+            return
+        try:
+            f = float(str(val).replace(",", "."))
+            cls.DEFAULT_FALLBACK_THICKNESS = f if 0.5 <= f <= 100.0 else None
+        except (TypeError, ValueError):
+            cls.DEFAULT_FALLBACK_THICKNESS = None
+
+    @classmethod
+    def set_thickness_keywords(cls, rules):
+        """Cập nhật danh sách từ khóa nhận biết độ dày ván từ tên file."""
+        cleaned = []
+        for item in rules or []:
+            if not isinstance(item, dict):
+                continue
+            kw = str(item.get("keyword", "")).strip()
+            try:
+                thk = float(str(item.get("thickness", "")).replace(",", "."))
+            except (TypeError, ValueError):
+                continue
+            if kw and 0.5 <= thk <= 100.0:
+                cleaned.append({"keyword": kw, "thickness": thk})
+        # Sắp xếp ưu tiên từ khóa dài nhất trước để tránh khớp nhầm từ khóa ngắn
+        cleaned.sort(key=lambda r: len(r["keyword"]), reverse=True)
+        cls.CUSTOM_THICKNESS_KEYWORDS = cleaned
+
+    @staticmethod
+    def _fold_text(text: str) -> str:
+        s = str(text or "").replace("đ", "d").replace("Đ", "D")
+        s = unicodedata.normalize("NFD", s)
+        return "".join(ch for ch in s if unicodedata.category(ch) != "Mn").lower()
+
+    @classmethod
+    def _extract_keyword_thickness(cls, file_name, rules=None):
+        """Khớp từ khóa trong tên file (không phân biệt hoa/thường & dấu tiếng Việt)."""
+        active_rules = cls.CUSTOM_THICKNESS_KEYWORDS if rules is None else rules
+        if not active_rules:
+            return None, ""
+        folded_name = cls._fold_text(file_name)
+        best_match = None
+        for r in active_rules:
+            kw = str(r.get("keyword", "")).strip()
+            if not kw:
+                continue
+            folded_kw = cls._fold_text(kw)
+            if folded_kw and folded_kw in folded_name:
+                if best_match is None or len(folded_kw) > len(best_match[2]):
+                    best_match = (float(r["thickness"]), kw, folded_kw)
+        if best_match is not None:
+            return best_match[0], best_match[1]
+        return None, ""
 
     @classmethod
     def get_z_danger_codes(cls, analysis) -> list[str]:
@@ -148,6 +207,7 @@ class GCodeParser:
         lines = content.splitlines()
         comment_thk = cls._extract_comment_thickness(lines)
         filename_thk = cls._extract_filename_thickness(p.name)
+        keyword_thk, keyword_matched = cls._extract_keyword_thickness(p.name)
 
         cur_x, cur_y, cur_z = 0.0, 0.0, 0.0
         z_initialized = False
@@ -405,6 +465,8 @@ class GCodeParser:
             "first_z_seg_idx": first_z_seg_idx if first_z_seg_idx is not None else 0,
             "comment_thickness": comment_thk,
             "filename_thickness": filename_thk,
+            "keyword_thickness": keyword_thk,
+            "keyword_matched": keyword_matched,
             "width": max_x - min_x,
             "height": max_y - min_y,
             "cut_length_m": total_cut_len / 1000.0,
@@ -429,12 +491,22 @@ class GCodeParser:
         else:
             datum = "top" if min_cut_z < -0.05 else "bottom"
 
-        # 2. Xác định độ dày ván theo ưu tiên: thủ công -> comment -> tên file -> ước tính từ Z
+        # 2. Xác định độ dày ván theo ưu tiên: thủ công -> keyword tùy chỉnh -> mặc định (nếu đặt) -> comment -> tên file -> ước tính từ Z
         thickness = None
         thickness_source = "unknown"
+        kw_thk = data.get("keyword_thickness")
+        kw_name = data.get("keyword_matched", "")
+        if kw_thk is None and data.get("file_name"):
+            kw_thk, kw_name = cls._extract_keyword_thickness(data["file_name"])
         if manual_thickness is not None and manual_thickness > 0:
             thickness = float(manual_thickness)
             thickness_source = "nhập tay"
+        elif kw_thk is not None:
+            thickness = float(kw_thk)
+            thickness_source = f"keyword: {kw_name}"
+        elif cls.DEFAULT_FALLBACK_THICKNESS is not None:
+            thickness = float(cls.DEFAULT_FALLBACK_THICKNESS)
+            thickness_source = "mặc định"
         elif data.get("comment_thickness") is not None:
             thickness = float(data["comment_thickness"])
             thickness_source = "trong G-code"

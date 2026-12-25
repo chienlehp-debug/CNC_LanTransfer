@@ -580,6 +580,21 @@ def apply_ttk_theme(style: ttk.Style) -> None:
     style.map("Treeview.Heading", background=[("active", SURFACE_HOVER)], foreground=[("active", TEXT)])
     style.map("Treeview", background=[("selected", SELECT_BG)], foreground=[("selected", SELECT_FG)])
 
+    style.configure("TNotebook", background=BG, borderwidth=0, tabmargins=(2, 2, 2, 0))
+    style.configure(
+        "TNotebook.Tab",
+        background=SURFACE_3,
+        foreground=TEXT_MUTED,
+        bordercolor=BORDER,
+        padding=(12, 5),
+        font=FONT_UI_BOLD,
+    )
+    style.map(
+        "TNotebook.Tab",
+        background=[("selected", SURFACE), ("active", SURFACE_HOVER)],
+        foreground=[("selected", TEXT), ("active", TEXT)],
+    )
+
     style.configure(
         "TCombobox",
         fieldbackground=SURFACE_2,

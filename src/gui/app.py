@@ -95,6 +95,8 @@ class CNCApp:
 
         # Cấu hình & Engine
         self.config_mgr = ConfigManager()
+        GCodeParser.set_thickness_keywords(self.config_mgr.get_thickness_keywords())
+        GCodeParser.set_default_thickness(self.config_mgr.get_default_thickness())
         saved_geo = self.config_mgr.get_settings().get("last_window_geometry", "")
         if saved_geo and "x" in saved_geo:
             try:
@@ -2538,8 +2540,8 @@ class CNCApp:
         """Mở cửa sổ Cài đặt & Quản lý danh sách máy CNC bên trong."""
         dlg = tk.Toplevel(self.root)
         dlg.title("⚙️ Cài Đặt & Quản Lý Danh Sách Máy CNC")
-        dlg.geometry("780x520")
-        dlg.minsize(700, 460)
+        dlg.geometry("800x560")
+        dlg.minsize(720, 500)
         dlg.transient(self.root)
         dlg.grab_set()
 
@@ -2573,8 +2575,27 @@ class CNCApp:
             fg=T.TEXT_MUTED
         ).pack(anchor="w", pady=(2, 0))
 
+        # Bottom Frame (pack side="bottom" TRƯỚC Notebook để không bao giờ bị đẩy khuất!)
+        bottom_f = tk.Frame(dlg, bg=T.BG, padx=12, pady=8)
+        bottom_f.pack(fill="x", side="bottom")
+
+        btn_close = T.RoundedButton(
+            bottom_f, text="Hoàn Tất & Đóng", font=T.FONT_UI_BOLD, padx=16, pady=5, radius=7,
+            command=dlg.destroy, **self._btn_kwargs("secondary")
+        )
+        btn_close.pack(side="right")
+
+        # Tabs: Máy CNC | Độ Dày Ván (Keyword)
+        nb = ttk.Notebook(dlg)
+        nb.pack(fill="both", expand=True, padx=10, pady=2)
+
+        tab_machines = tk.Frame(nb, bg=T.BG)
+        tab_keywords = tk.Frame(nb, bg=T.BG)
+        nb.add(tab_machines, text="  Máy CNC  ")
+        nb.add(tab_keywords, text="  Độ Dày Ván (Keyword)  ")
+
         # Body Frame: Left (List) & Right (Form)
-        body_f = tk.Frame(dlg, bg=T.BG, padx=10, pady=4)
+        body_f = tk.Frame(tab_machines, bg=T.BG, padx=6, pady=6)
         body_f.pack(fill="both", expand=True)
 
         dlg_panel_kw: dict[str, Any] = {
@@ -2941,17 +2962,195 @@ class CNCApp:
         )
         btn_test.pack(side="left")
 
-        # Bottom Frame
-        bottom_f = tk.Frame(dlg, bg=T.BG, padx=12, pady=10)
-        bottom_f.pack(fill="x", side="bottom")
-
-        btn_close = T.RoundedButton(
-            bottom_f, text="Hoàn Tất & Đóng", font=T.FONT_UI_BOLD, padx=16, pady=5, radius=7,
-            command=dlg.destroy, **self._btn_kwargs("secondary")
+        # --- TAB 2: DANH SÁCH KEYWORD NHẬN BIẾT ĐỘ DÀY VÁN ---
+        kw_wrap = T.RoundedPanel(
+            tab_keywords, text="Quy Tắc Nhận Biết Độ Dày Theo Từ Khóa Tên File",
+            padx=14, pady=10, **dlg_panel_kw
         )
-        btn_close.pack(side="right")
+        kw_wrap.pack(fill="both", expand=True, padx=6, pady=6)
+        kw_body = kw_wrap.body
 
-        # Khởi động nạp dữ liệu vào tree
+        tk.Label(
+            kw_body,
+            text=(
+                "Khi tên file G-code (.nc / .tap / .gcode) chứa từ khóa dưới đây (không phân biệt hoa/thường hoặc dấu tiếng Việt),\n"
+                "phần mềm sẽ tự áp độ dày ván tương ứng để mô phỏng, kiểm tra cảnh báo dao cao hơn ván / đâm mặt bàn.\n"
+                "Ưu tiên: Nhập tay ở khung Preview  →  Keyword tùy chỉnh (dài nhất trước)  →  Comment G-code  →  Số 'XXmm' trong tên file."
+            ),
+            font=T.FONT_SM, bg=T.SURFACE, fg=T.TEXT_MUTED, justify="left", anchor="w",
+        ).pack(fill="x", pady=(0, 8))
+
+        # Pack status, mặc định khi không khớp keyword & form cố định ở đáy TRƯỚC bảng Treeview!
+        lbl_kw_status = tk.Label(kw_body, text="", font=T.FONT_UI_BOLD, bg=T.SURFACE, fg=T.GREEN_TEXT, anchor="w")
+        lbl_kw_status.pack(side="bottom", fill="x", pady=(2, 0))
+
+        def_row = tk.Frame(kw_body, bg=T.SURFACE, pady=4)
+        def_row.pack(side="bottom", fill="x")
+
+        cur_def = self.config_mgr.get_default_thickness()
+        var_def_thk = tk.StringVar(value=f"{cur_def:g}" if cur_def is not None else "")
+        tk.Label(
+            def_row, text="Nếu không có keyword thì để:", font=T.FONT_UI_BOLD, bg=T.SURFACE, fg=T.TEXT_MUTED
+        ).pack(side="left")
+        e_def_thk = tk.Entry(def_row, textvariable=var_def_thk, width=8, font=T.FONT_MONO, **entry_kw)
+        e_def_thk.pack(side="left", padx=(6, 4), ipady=2)
+        tk.Label(
+            def_row, text="mm  (để trống = tự dò XXmm / ước tính Z)", font=T.FONT_SM, bg=T.SURFACE, fg=T.TEXT_DIM
+        ).pack(side="left", padx=(0, 8))
+
+        def _save_default_thk():
+            raw = var_def_thk.get().strip().replace(",", ".")
+            if not raw:
+                self.config_mgr.set_default_thickness(None)
+                GCodeParser.set_default_thickness(None)
+                msg = "✓ Đã đặt mặc định: Tự dò XXmm / ước tính Z khi không khớp keyword!"
+            else:
+                try:
+                    val = float(raw)
+                except ValueError:
+                    lbl_kw_status.config(text="✖ Độ dày mặc định phải là số (hoặc để trống)!", fg=T.ERROR_TEXT)
+                    e_def_thk.focus_set()
+                    return
+                if not (0.5 <= val <= 100.0):
+                    lbl_kw_status.config(text="✖ Độ dày mặc định hợp lệ từ 0.5 đến 100 mm!", fg=T.ERROR_TEXT)
+                    return
+                self.config_mgr.set_default_thickness(val)
+                GCodeParser.set_default_thickness(val)
+                var_def_thk.set(f"{val:g}")
+                msg = f"✓ Đã lưu độ dày mặc định khi không khớp keyword: {val:g} mm!"
+            self._pc_hazard_cache.clear()
+            self._cnc_hazard_cache.clear()
+            self._refresh_pc_files()
+            if self._active_preview_source and self._active_preview_ref:
+                self._reload_active_preview()
+            lbl_kw_status.config(text=msg, fg=T.GREEN_TEXT)
+
+        T.RoundedButton(
+            def_row, text="Lưu Mặc Định", font=T.FONT_SM_BOLD, padx=10, pady=3, radius=6,
+            command=_save_default_thk, **self._btn_kwargs("secondary")
+        ).pack(side="left")
+        e_def_thk.bind("<Return>", lambda e: _save_default_thk())
+
+        kw_form = tk.Frame(kw_body, bg=T.SURFACE, pady=6)
+        kw_form.pack(side="bottom", fill="x")
+
+        kw_tree_card = T.RoundedPanel(
+            kw_body, bg=T.SURFACE_2, outer_bg=T.SURFACE, border=T.BORDER, radius=8, padx=4, pady=4
+        )
+        kw_tree_card.pack(side="top", fill="both", expand=True)
+
+        kw_tree = ttk.Treeview(kw_tree_card.body, columns=("keyword", "thickness"), show="headings", height=6, selectmode="browse")
+        kw_tree.heading("keyword", text="Từ khóa trong tên file (Keyword)")
+        kw_tree.heading("thickness", text="Độ dày ván (mm)")
+        kw_tree.column("keyword", width=360, anchor="w")
+        kw_tree.column("thickness", width=140, anchor="center")
+        kw_sb = ttk.Scrollbar(kw_tree_card.body, orient="vertical", command=kw_tree.yview)
+        kw_tree.configure(yscrollcommand=kw_sb.set)
+        kw_tree.pack(side="left", fill="both", expand=True)
+        kw_sb.pack(side="right", fill="y")
+
+        # Biểu mẫu thêm / sửa / xóa keyword
+        kw_rules = list(self.config_mgr.get_thickness_keywords())
+        var_kw = tk.StringVar()
+        var_kw_thk = tk.StringVar(value="17.5")
+
+        tk.Label(kw_form, text="Từ khóa:", font=T.FONT_UI_BOLD, bg=T.SURFACE, fg=T.TEXT_MUTED).pack(side="left")
+        e_kw = tk.Entry(kw_form, textvariable=var_kw, width=26, font=T.FONT_MONO, **entry_kw)
+        e_kw.pack(side="left", padx=(6, 12), ipady=2)
+
+        tk.Label(kw_form, text="Độ dày (mm):", font=T.FONT_UI_BOLD, bg=T.SURFACE, fg=T.TEXT_MUTED).pack(side="left")
+        e_kw_thk = tk.Entry(kw_form, textvariable=var_kw_thk, width=8, font=T.FONT_MONO, **entry_kw)
+        e_kw_thk.pack(side="left", padx=(6, 12), ipady=2)
+
+        def _refresh_kw_tree(select_kw=None):
+            for it in kw_tree.get_children():
+                kw_tree.delete(it)
+            for idx, r in enumerate(kw_rules):
+                iid = f"kw_{idx}"
+                kw_tree.insert("", "end", iid=iid, values=(r["keyword"], f"{r['thickness']:g}"))
+                if select_kw and r["keyword"].lower() == select_kw.lower():
+                    kw_tree.selection_set(iid)
+                    kw_tree.see(iid)
+
+        def _on_kw_select(event=None):
+            sel = kw_tree.selection()
+            if not sel:
+                return
+            vals = kw_tree.item(sel[0], "values")
+            if vals:
+                var_kw.set(vals[0])
+                var_kw_thk.set(vals[1])
+
+        kw_tree.bind("<<TreeviewSelect>>", _on_kw_select)
+
+        def _apply_and_save_keywords(rules_to_save, ok_msg):
+            saved = self.config_mgr.set_thickness_keywords(rules_to_save)
+            kw_rules[:] = saved
+            GCodeParser.set_thickness_keywords(saved)
+            self._pc_hazard_cache.clear()
+            self._cnc_hazard_cache.clear()
+            _refresh_kw_tree(select_kw=var_kw.get().strip())
+            # Quét lại bảng PC & làm mới bản xem trước đang mở để áp dụng độ dày mới ngay!
+            self._refresh_pc_files()
+            if self._active_preview_source and self._active_preview_ref:
+                self._reload_active_preview()
+            lbl_kw_status.config(text=ok_msg, fg=T.GREEN_TEXT)
+
+        def _add_or_update_kw():
+            kw_txt = var_kw.get().strip()
+            if not kw_txt:
+                lbl_kw_status.config(text="✖ Chưa nhập từ khóa!", fg=T.ERROR_TEXT)
+                e_kw.focus_set()
+                return
+            try:
+                thk_val = float(var_kw_thk.get().strip().replace(",", "."))
+            except ValueError:
+                lbl_kw_status.config(text="✖ Độ dày phải là số (VD: 5, 7, 12, 17.5, 18)!", fg=T.ERROR_TEXT)
+                e_kw_thk.focus_set()
+                return
+            if not (0.5 <= thk_val <= 100.0):
+                lbl_kw_status.config(text="✖ Độ dày hợp lệ từ 0.5 đến 100 mm!", fg=T.ERROR_TEXT)
+                return
+
+            updated = False
+            for r in kw_rules:
+                if r["keyword"].lower() == kw_txt.lower():
+                    r["keyword"] = kw_txt
+                    r["thickness"] = thk_val
+                    updated = True
+                    break
+            if not updated:
+                kw_rules.append({"keyword": kw_txt, "thickness": thk_val})
+            msg = f"✓ Đã {'cập nhật' if updated else 'thêm & lưu'} quy tắc: '{kw_txt}' → {thk_val:g} mm!"
+            _apply_and_save_keywords(kw_rules, msg)
+
+        def _delete_kw():
+            sel = kw_tree.selection()
+            if not sel:
+                lbl_kw_status.config(text="⚠ Chọn 1 dòng từ khóa để xóa.", fg=T.AMBER_TEXT)
+                return
+            vals = kw_tree.item(sel[0], "values")
+            if not vals:
+                return
+            target = str(vals[0]).lower()
+            kw_rules[:] = [r for r in kw_rules if r["keyword"].lower() != target]
+            var_kw.set("")
+            _apply_and_save_keywords(kw_rules, f"✓ Đã xóa từ khóa '{vals[0]}' và lưu cấu hình!")
+
+        T.RoundedButton(
+            kw_form, text="+ Thêm / Lưu", font=T.FONT_UI_BOLD, padx=12, pady=4, radius=6,
+            command=_add_or_update_kw, **self._btn_kwargs("primary_red")
+        ).pack(side="left", padx=(0, 6))
+        T.RoundedButton(
+            kw_form, text="Xóa", font=T.FONT_UI_BOLD, padx=10, pady=4, radius=6,
+            command=_delete_kw, **self._btn_kwargs("red_outline")
+        ).pack(side="left")
+
+        e_kw.bind("<Return>", lambda e: _add_or_update_kw())
+        e_kw_thk.bind("<Return>", lambda e: _add_or_update_kw())
+        _refresh_kw_tree()
+
+        # Khởi động nạp dữ liệu vào tree máy CNC
         _refresh_tree(select_id=getattr(self, "current_machine_id", None))
 
     def _scan_network_for_cnc(self, on_ip_selected=None):
