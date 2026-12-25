@@ -1,9 +1,9 @@
 ; Inno Setup Script cho CNC LAN Transfer
 ; Tác giả: CLV Design
-; Phiên bản: 1.07
+; Phiên bản: 2.0
 
 #define MyAppName "CNC LAN Transfer"
-#define MyAppVersion "1.07"
+#define MyAppVersion "2.0"
 #define MyAppPublisher "CLV Design"
 #define MyAppExeName "CNC_LanTransfer.exe"
 
@@ -16,7 +16,7 @@ DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 AllowNoIcons=yes
 OutputDir=dist
-OutputBaseFilename=CNC_LanTransfer_Setup_v1.07
+OutputBaseFilename=CNC_LanTransfer_Setup_v2.0
 SetupIconFile=assets\app_icon.ico
 WizardImageFile=assets\wizard_banner.bmp
 WizardSmallImageFile=assets\wizard_small.bmp

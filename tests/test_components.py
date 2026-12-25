@@ -67,6 +67,92 @@ def test_gcode_parser(tmp_path):
     print(f"   [OK] GCodeParser phân tích thành công: Width={info['width']}mm, Height={info['height']}mm, Z_min={info['min_z']}mm")
 
 
+def test_gcode_thickness_and_warnings(tmp_path):
+    print("-> Test GCodeParser thickness, toolpath & height-above-board warnings...")
+    from src.gui.gcode_viewer import GCodeParser
+
+    # 1. Filename & comment thickness parsing
+    assert GCodeParser._extract_filename_thickness("001_KL_608_17.5MM_1TRUOC.nc") == 17.5
+    assert GCodeParser._extract_filename_thickness("002_MDF_18MM_2SAU.nc") == 18.0
+    assert GCodeParser._extract_filename_thickness("HAU_TRANG_7MM.NC") == 7.0
+    assert GCodeParser._extract_filename_thickness("panel_1200x2400mm.nc") is None
+    assert GCodeParser._extract_comment_thickness(["(THICKNESS=17.5mm)", "G00 Z30"]) == 17.5
+
+    # 2. Normal top-datum file (G00 Z30 rapid + vertical plunge G01 Z-17.6): NO air-cut warning!
+    normal_f = tmp_path / "001_KL_608_17.5MM_2SAU.nc"
+    normal_f.write_text(
+        "T1 M6\nG90\nG00 X0 Y0 Z30\nG01 Z-17.6 F3000\nG01 X200 Y0\nG02 X250 Y50 R50\nG00 Z30\nM30\n"
+    )
+    d_norm = GCodeParser.parse_file(normal_f)
+    assert d_norm["tools"] == ["T1"]
+    assert d_norm["analysis"]["datum"] == "top"
+    assert d_norm["analysis"]["thickness"] == 17.5
+    assert d_norm["analysis"]["thickness_source"] == "tên file"
+    assert not any(w["code"] in ("CUT_ABOVE_BOARD", "CUT_ABOVE_THICKNESS", "RAPID_IN_BOARD", "CUT_TOO_DEEP") for w in d_norm["analysis"]["warnings"])
+    assert len(d_norm["segments"]) > 4
+
+    # 3. Same-name modified file must produce a different hash
+    h1 = d_norm["file_hash"]
+    normal_f.write_text(
+        "T1 M6\nG90\nG00 X0 Y0 Z30\nG01 Z-17.6 F3000\nG01 X210 Y0\nG00 Z30\nM30\n"
+    )
+    d_mod = GCodeParser.parse_file(normal_f)
+    assert d_mod["file_hash"] != h1
+
+    # 4. Bottom-datum file cutting HIGHER than board thickness (Z=20 > 17.5mm) -> ERROR warning!
+    above_bot = tmp_path / "002_MDF_17.5MM_BOT.nc"
+    above_bot.write_text(
+        "T2 M6\nG90\nG00 X0 Y0 Z35\nG01 Z20 F4000\nG01 X300 Y0 Z20\nG01 X300 Y100 Z20\nG00 Z35\nM30\n"
+    )
+    d_ab = GCodeParser.parse_file(above_bot)
+    assert d_ab["analysis"]["datum"] == "bottom"
+    assert any(w["code"] == "CUT_ABOVE_THICKNESS" and w["level"] == "error" for w in d_ab["analysis"]["warnings"])
+    assert len(d_ab["analysis"]["above_board_indices"]) >= 2
+
+    # 5. Top-datum file cutting above board surface (Z=+2.5 > 0) -> ERROR warning!
+    above_top = tmp_path / "003_MDF_18MM_TOP_AIR.nc"
+    above_top.write_text(
+        "G90\nG00 X0 Y0 Z30\nG01 Z-18 F4000\nG01 X100 Y0\nG01 Z2.5\nG01 X200 Y0 Z2.5\nG00 Z30\nM30\n"
+    )
+    d_at = GCodeParser.parse_file(above_top)
+    assert d_at["analysis"]["datum"] == "top"
+    assert any(w["code"] == "CUT_ABOVE_BOARD" and w["level"] == "error" for w in d_at["analysis"]["warnings"])
+
+    # 6. Top-datum rapid G00 below board surface + cut too deep
+    danger_f = tmp_path / "004_MDF_17MM_DANGER.nc"
+    danger_f.write_text(
+        "G90\nG00 X0 Y0 Z-1\nG00 X100 Y0\nG01 Z-20 F3000\nG01 X200 Y0\nM30\n"
+    )
+    d_dg = GCodeParser.parse_file(danger_f)
+    codes = {w["code"] for w in d_dg["analysis"]["warnings"]}
+    assert "RAPID_IN_BOARD" in codes and "CUT_TOO_DEEP" in codes
+
+    # 7. Manual thickness override on bottom-datum file
+    d_ov = GCodeParser.analyze_z_and_thickness(
+        GCodeParser.parse_file(
+            _write_tmp(tmp_path / "no_thk.nc", "G90\nG00 X0 Y0 Z30\nG01 Z15 F2000\nG01 X100 Y0 Z15\nM30\n")
+        ),
+        datum_mode="bottom",
+        manual_thickness=12.0,
+    )
+    assert any(w["code"] == "CUT_ABOVE_THICKNESS" for w in d_ov["warnings"])
+    # 8. Regression: initial G00 before any Z must NOT trigger false RAPID_IN_BOARD at Z=0.00!
+    first_z_f = tmp_path / "005_MDF_17.5MM_FIRST_Z.nc"
+    first_z_f.write_text(
+        "T1 M6\nG90\nG00 X100 Y100\nG00 Z57\nG01 Z4 F5000\nG01 X300 Y100 Z4\nG00 Z57\nM30\n"
+    )
+    d_fz = GCodeParser.parse_file(first_z_f)
+    assert d_fz["analysis"]["datum"] == "bottom"
+    assert not any(w["code"] == "RAPID_IN_BOARD" for w in d_fz["analysis"]["warnings"]), d_fz["analysis"]["warnings"]
+
+    print("   [OK] GCode thickness, toolpath & height warnings passed!")
+
+
+def _write_tmp(path: Path, text: str) -> Path:
+    path.write_text(text)
+    return path
+
+
 def test_folder_transfer_simulation(tmp_path):
     print("-> Test cấu trúc truyền tải thư mục...")
     # Tạo thư mục test với các file giả lập
@@ -173,6 +259,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as td:
         p = Path(td)
         test_gcode_parser(p)
+        test_gcode_thickness_and_warnings(p)
         test_folder_transfer_simulation(p)
     
     print("\n🎉 TẤT CẢ CÁC BÀI KIỂM THỬ ĐỀU ĐẠT CHUẨN!")

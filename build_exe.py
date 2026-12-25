@@ -20,7 +20,7 @@ import time
 import zipfile
 from pathlib import Path
 
-VERSION = "v1.07"
+VERSION = "v2.0"
 OUTPUT_NAME = "CNC_LanTransfer"
 PROJECT_ROOT = Path(__file__).resolve().parent
 LOCAL_BUILD_ROOT = Path(tempfile.gettempdir()) / "CNC_LanTransfer_build"
@@ -222,12 +222,22 @@ def build():
     verify_pyinstaller_archive(extract_dir / f"{OUTPUT_NAME}.exe")
     copy_and_verify(local_zip, dist_dir / portable_name)
 
-    # 5. Đồng bộ Desktop & Setup\App\CNC_LanTransfer (và dọn bản cũ)
+    # 5. Đồng bộ Desktop & Setup\App\CNC_LanTransfer (và dọn sạch mọi bản cũ!)
     desktop_dir = Path.home() / "Desktop"
     copy_and_verify(local_exe, desktop_dir / f"{OUTPUT_NAME}.exe")
     if setup_built:
         copy_and_verify(local_setup, desktop_dir / setup_name)
     copy_and_verify(local_zip, desktop_dir / portable_name)
+
+    for clean_dir in (desktop_dir, dist_dir):
+        for old_f in clean_dir.iterdir():
+            if old_f.is_file() and old_f.name not in (f"{OUTPUT_NAME}.exe", setup_name, portable_name):
+                if old_f.name.startswith((f"{OUTPUT_NAME}_Setup_", f"{OUTPUT_NAME}_Portable_")):
+                    try:
+                        old_f.unlink()
+                        print(f"    [CLEAN] Đã xóa bản cũ: {old_f}")
+                    except Exception as e:
+                        print(f"    [!] Không xóa được {old_f}: {e}")
 
     for setup_dir in (LOCAL_SETUP_DIR, GDRIVE_SETUP_DIR):
         if setup_dir.parent.parent.exists():

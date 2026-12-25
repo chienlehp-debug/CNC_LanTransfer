@@ -33,7 +33,7 @@ from ..core.transfer_engine import TransferEngine
 from ..core.lnc_client import LNCClient
 from ..core.ftp_client import FTPClient
 from ..core.smb_client import SMBClient
-from .gcode_viewer import GCodePreviewFrame
+from .gcode_viewer import GCodeParser, GCodePreviewFrame
 from . import theme as T
 
 
@@ -64,6 +64,16 @@ class CNCApp:
         self.is_connected = False
         self._connected_proto = None
         self.preview_visible = True
+        self._preview_req_id = 0
+        self._active_preview_source = ""
+        self._active_preview_ref = ""
+        self._active_pc_sig = None
+        self._active_cnc_sig = None
+        self._suppress_tree_select = False
+        self._cnc_item_meta = {}
+        self._pc_hazard_cache = {}
+        self._cnc_hazard_cache = {}
+        self._pc_scan_gen = 0
         self._is_startup = True
         self._upload_results = []
 
@@ -472,22 +482,28 @@ class CNCApp:
         pc_tree_card.pack(fill="both", expand=True)
         pc_tree_frame = pc_tree_card.body
 
+        self._build_tree_icons()
+
         self.pc_tree = ttk.Treeview(
             pc_tree_frame,
-            columns=("name", "date", "size"),
-            show="headings",
+            columns=("date", "size"),
+            show="tree headings",
             selectmode="extended"
         )
         self.pc_tree.bind("<Double-1>", self._on_pc_tree_double_click)
         self.pc_tree.bind("<<TreeviewSelect>>", self._on_pc_select)
-        self.pc_tree.heading("name", text="Tên file / Thư mục")
+        self.pc_tree.heading("#0", text="Tên file / Thư mục", anchor="w")
         self.pc_tree.heading("date", text="Ngày sửa")
         self.pc_tree.heading("size", text="Dung lượng")
 
-        self.pc_tree.column("name", width=180, minwidth=95, stretch=True, anchor="w")
-        self.pc_tree.column("date", width=116, minwidth=0, stretch=False, anchor="center")
-        self.pc_tree.column("size", width=74, minwidth=58, stretch=False, anchor="e")
-        self.pc_tree.tag_configure("warn_len", foreground=T.AMBER_TEXT)
+        self.pc_tree.column("#0", width=220, minwidth=120, stretch=True, anchor="w")
+        self.pc_tree.column("date", width=84, minwidth=0, stretch=False, anchor="center")
+        self.pc_tree.column("size", width=74, minwidth=62, stretch=False, anchor="e")
+        self.pc_tree.tag_configure("folder", background="#252117", foreground="#F2DF9F", font=T.FONT_UI_BOLD)
+        self.pc_tree.tag_configure("folder_warn", background="#2E2116", foreground="#F5A65B", font=T.FONT_UI_BOLD)
+        self.pc_tree.tag_configure("file_nc", background=T.SURFACE_2, foreground=T.TEXT, font=T.FONT_UI)
+        self.pc_tree.tag_configure("file_warn", background="#2E191D", foreground="#F2A2AA", font=T.FONT_UI)
+        self.pc_tree.tag_configure("file_danger", background="#54161D", foreground="#FFE3E6", font=T.FONT_UI_BOLD)
         self.pc_tree.bind("<Configure>", lambda e: self._schedule_tree_col_fit(self.pc_tree, "pc"))
 
         pc_scroll = ttk.Scrollbar(pc_tree_frame, orient="vertical", command=self.pc_tree.yview)
@@ -604,19 +620,24 @@ class CNCApp:
 
         self.cnc_tree = ttk.Treeview(
             cnc_tree_frame,
-            columns=("name", "date", "size"),
-            show="headings",
+            columns=("date", "size"),
+            show="tree headings",
             selectmode="extended"
         )
         self.cnc_tree.bind("<Double-1>", self._on_cnc_tree_double_click)
         self.cnc_tree.bind("<<TreeviewSelect>>", self._on_cnc_select)
-        self.cnc_tree.heading("name", text="Tên file trong Máy CNC")
+        self.cnc_tree.heading("#0", text="Tên file trong Máy CNC", anchor="w")
         self.cnc_tree.heading("date", text="Ngày tạo")
         self.cnc_tree.heading("size", text="Dung lượng")
 
-        self.cnc_tree.column("name", width=180, minwidth=95, stretch=True, anchor="w")
-        self.cnc_tree.column("date", width=116, minwidth=0, stretch=False, anchor="center")
-        self.cnc_tree.column("size", width=74, minwidth=58, stretch=False, anchor="e")
+        self.cnc_tree.column("#0", width=220, minwidth=120, stretch=True, anchor="w")
+        self.cnc_tree.column("date", width=84, minwidth=0, stretch=False, anchor="center")
+        self.cnc_tree.column("size", width=74, minwidth=62, stretch=False, anchor="e")
+        self.cnc_tree.tag_configure("folder", background="#252117", foreground="#F2DF9F", font=T.FONT_UI_BOLD)
+        self.cnc_tree.tag_configure("folder_warn", background="#2E2116", foreground="#F5A65B", font=T.FONT_UI_BOLD)
+        self.cnc_tree.tag_configure("file_nc", background=T.SURFACE_2, foreground=T.TEXT, font=T.FONT_UI)
+        self.cnc_tree.tag_configure("file_warn", background="#2E191D", foreground="#F2A2AA", font=T.FONT_UI)
+        self.cnc_tree.tag_configure("file_danger", background="#54161D", foreground="#FFE3E6", font=T.FONT_UI_BOLD)
         self.cnc_tree.bind("<Configure>", lambda e: self._schedule_tree_col_fit(self.cnc_tree, "cnc"))
 
         cnc_scroll = ttk.Scrollbar(cnc_tree_frame, orient="vertical", command=self.cnc_tree.yview)
@@ -643,7 +664,7 @@ class CNCApp:
         # -------------------------------------------------------------
         # 2.4 BẢNG PHẢI: XEM TRƯỚC ĐƯỜNG DAO G-CODE (KÉO GIÃN ĐƯỢC)
         # -------------------------------------------------------------
-        self.preview_frame = GCodePreviewFrame(self.main_panes)
+        self.preview_frame = GCodePreviewFrame(self.main_panes, on_reload=self._reload_active_preview)
 
         self.main_panes.add(dual_pane, minsize=520, stretch="always")
         self.main_panes.add(self.preview_frame, minsize=220, stretch="always")
@@ -1011,22 +1032,108 @@ class CNCApp:
                 pass
         self._col_resize_jobs[key] = tree.after(45, lambda: self._fit_tree_columns(tree, key))
 
+    GCODE_EXTS = (".nc", ".tap", ".gcode", ".txt")
+
+    @staticmethod
+    def _compact_date(date_str: str) -> str:
+        """Rút gọn ngày giờ hiển thị (VD: '2026/12/25 13:56:17' -> '25/12 13:56') để nhường chỗ cho tên file."""
+        s = str(date_str or "").strip()
+        if not s:
+            return ""
+        parts = s.replace("-", "/").split()
+        d_part = parts[0].split("/")
+        if len(d_part) == 3:
+            dd_mm = f"{d_part[2]}/{d_part[1]}" if len(d_part[0]) == 4 else f"{d_part[0]}/{d_part[1]}"
+        else:
+            dd_mm = parts[0][:5]
+        hm = parts[1][:5] if len(parts) > 1 else ""
+        return f"{dd_mm} {hm}".strip()
+
+    def _build_tree_icons(self):
+        """Tạo bộ icon phẳng đồng bộ phong cách ZoneLock (folder vàng nhạt / quá ký tự cam / file G-code cyan)."""
+        self._tree_icons = {}
+        if not HAS_PIL or Image is None or ImageTk is None:
+            return
+        from PIL import ImageDraw
+        s = 4
+        w = h = 16 * s
+
+        def _make_folder(body_fill, edge_col, tab_fill, up_arrow=False):
+            im = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+            d = ImageDraw.Draw(im)
+            # Kiểu duo-tone mảnh gọn, bo góc đều tay giống bộ icon UI hiện đại
+            d.rounded_rectangle((1 * s, 2.5 * s, 7 * s, 6.5 * s), radius=s, fill=tab_fill, outline=edge_col, width=s // 2)
+            d.rounded_rectangle((1 * s, 5 * s, 15 * s, 13.5 * s), radius=int(1.6 * s), fill=body_fill, outline=edge_col, width=s // 2)
+            if up_arrow:
+                d.polygon([(8 * s, 6.8 * s), (5.5 * s, 10 * s), (7.1 * s, 10 * s), (7.1 * s, 12 * s),
+                           (8.9 * s, 12 * s), (8.9 * s, 10 * s), (10.5 * s, 10 * s)], fill="#1A1A20")
+            return ImageTk.PhotoImage(im.resize((16, 16), Image.Resampling.LANCZOS))
+
+        # 1. Thư mục thường: vàng nhạt dịu mắt
+        self._tree_icons["folder"] = _make_folder("#3D3726", "#EBD082", "#4E452C")
+        # 2. Thư mục vượt giới hạn LNC (>21 ký tự / có dấu): màu cam rõ ràng
+        self._tree_icons["folder_warn"] = _make_folder("#432B1A", "#F29E4C", "#59371E")
+        # 3. Thư mục lên cấp (..): vàng nhạt + mũi tên lên
+        self._tree_icons["folder_up"] = _make_folder("#EBD082", "#C9A94F", "#D9B95E", up_arrow=True)
+
+        def _make_doc(body_fill, accent):
+            im_d = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+            dn = ImageDraw.Draw(im_d)
+            dn.polygon([(2.8 * s, 1.5 * s), (10.2 * s, 1.5 * s), (13.2 * s, 4.5 * s), (13.2 * s, 14.5 * s), (2.8 * s, 14.5 * s)],
+                       fill=body_fill, outline=accent)
+            dn.line([(2.8 * s, 1.5 * s), (10.2 * s, 1.5 * s), (13.2 * s, 4.5 * s), (13.2 * s, 14.5 * s), (2.8 * s, 14.5 * s), (2.8 * s, 1.5 * s)],
+                    fill=accent, width=s // 2)
+            dn.polygon([(10.2 * s, 1.5 * s), (10.2 * s, 4.5 * s), (13.2 * s, 4.5 * s)], fill=accent)
+            for ry in (7.0, 9.5, 12.0):
+                dn.line([(5.0 * s, int(ry * s)), (11.0 * s, int(ry * s))], fill=accent, width=max(2, int(0.75 * s)))
+            return ImageTk.PhotoImage(im_d.resize((16, 16), Image.Resampling.LANCZOS))
+
+        # 4. File G-code hợp lệ (xanh cyan), quá ký tự (đỏ nhạt), và lỗi dao nguy hiểm (đỏ đậm)
+        self._tree_icons["file_nc"] = _make_doc("#1F2C33", "#6BCBD9")
+        self._tree_icons["file_warn"] = _make_doc("#3A1E23", "#E57A84")
+        self._tree_icons["file_danger"] = _make_doc("#6E1B24", "#FF6B78")
+
+    @staticmethod
+    def _file_exceeds_lnc_limit(file_name: str) -> bool:
+        """Kiểm tra tên tệp vượt giới hạn 31 byte ASCII của LNC (scif_dll.dll)."""
+        nm = str(file_name).strip()
+        return (not nm.isascii()) or (len(nm.encode("utf-8")) > LNCClient.MAX_NAME_BYTES)
+
+    def _is_cnc_item_folder(self, item_name: str) -> bool:
+        """Nhận diện chắc chắn mục trong cnc_tree là thư mục hay tệp (không phụ thuộc emoji)."""
+        meta = self._cnc_item_meta.get(item_name)
+        if meta is not None and "is_folder" in meta:
+            return bool(meta["is_folder"])
+        if item_name.startswith("/"):
+            return True
+        try:
+            tags = self.cnc_tree.item(item_name, "tags") or ()
+            if "folder" in tags or "folder_warn" in tags:
+                return True
+            txt = self.cnc_tree.item(item_name, "text") or ""
+            if "📂" in str(txt):
+                return True
+        except Exception:
+            pass
+        return False
+
     def _fit_tree_columns(self, tree, key):
         self._col_resize_jobs.pop(key, None)
         tw = tree.winfo_width()
         if tw < 80 or abs(tw - self._last_tree_widths.get(key, -99)) < 4:
             return
         self._last_tree_widths[key] = tw
-        size_w = 72
-        if tw < 305:
+        sb_w = 18  # Chừa chỗ cho thanh cuộn dọc để không cắt chữ 'Dung lượng'
+        size_w = 74
+        if tw < 365:
             tree.column("date", width=0, minwidth=0, stretch=False)
-            tree.column("size", width=size_w, minwidth=56, stretch=False)
-            tree.column("name", width=max(90, tw - size_w - 6))
+            tree.column("size", width=size_w, minwidth=62, stretch=False)
+            tree.column("#0", width=max(140, tw - size_w - sb_w))
         else:
-            date_w = 114
-            tree.column("date", width=date_w, minwidth=90, stretch=False)
-            tree.column("size", width=size_w, minwidth=58, stretch=False)
-            tree.column("name", width=max(120, tw - date_w - size_w - 6))
+            date_w = 84
+            tree.column("date", width=date_w, minwidth=72, stretch=False)
+            tree.column("size", width=size_w, minwidth=62, stretch=False)
+            tree.column("#0", width=max(170, tw - date_w - size_w - sb_w))
 
     def _open_author_zalo(self):
         """Mở đường dẫn Zalo liên hệ của CLV."""
@@ -1112,21 +1219,43 @@ class CNCApp:
             self.root.after(40, self._set_initial_sash)
             self.preview_frame.reset_view()
 
+    def _reload_active_preview(self):
+        """Ép tải lại bản xem trước đang mở (bỏ qua cache CNC)."""
+        if self._active_preview_source == "cnc" and self._active_preview_ref:
+            self._load_cnc_preview_for(self._active_preview_ref, force_reload=True)
+        elif self._active_preview_source == "pc" and self._active_preview_ref:
+            self._load_pc_preview_for(Path(self._active_preview_ref))
+
+    def _load_pc_preview_for(self, p: Path):
+        if not hasattr(self, "preview_frame") or not self.preview_visible:
+            return
+        self._preview_req_id += 1
+        self._active_preview_source = "pc"
+        self._active_preview_ref = str(p)
+        if p.exists() and p.is_file():
+            if p.suffix.lower() in (".nc", ".tap", ".gcode", ".txt"):
+                st = p.stat()
+                self._active_pc_sig = (st.st_size, st.st_mtime_ns)
+                self.preview_frame.load_file(p, source_label="PC", display_name=p.name)
+                if self.preview_frame.parsed_data:
+                    codes = GCodeParser.get_z_danger_codes(self.preview_frame.parsed_data.get("analysis"))
+                    self._pc_hazard_cache[(str(p), st.st_size, st.st_mtime_ns)] = bool(codes)
+                    self._apply_tree_file_style(self.pc_tree, str(p), p.name, is_danger=bool(codes), is_pc=True)
+            else:
+                self._active_pc_sig = None
+                self.preview_frame.clear(f"Tệp '{p.name}' không phải định dạng G-Code.")
+        elif p.exists() and p.is_dir():
+            self._active_pc_sig = None
+            self.preview_frame.clear(f"📁 Thư mục máy tính: {p.name}\n(Nhấp vào tệp .nc để xem trước đường cắt)")
+
     def _on_pc_select(self, event=None):
         """Khi người dùng chọn tệp/thư mục bên bảng PC -> Xem trước đường dao."""
-        if not hasattr(self, "preview_frame") or not self.preview_visible:
+        if self._suppress_tree_select or not hasattr(self, "preview_frame") or not self.preview_visible:
             return
         sel = self.pc_tree.selection()
         if not sel or sel[0] == "__UP_PC__":
             return
-        p = Path(sel[0])
-        if p.exists() and p.is_file():
-            if p.suffix.lower() in (".nc", ".tap", ".gcode", ".txt"):
-                self.preview_frame.load_file(p)
-            else:
-                self.preview_frame.clear(f"Tệp '{p.name}' không phải định dạng G-Code.")
-        elif p.exists() and p.is_dir():
-            self.preview_frame.clear(f"📁 Thư mục máy tính: {p.name}\n(Nhấp vào tệp .nc để xem trước đường cắt)")
+        self._load_pc_preview_for(Path(sel[0]))
 
     def _on_pc_tree_double_click(self, event=None):
         sel = self.pc_tree.focus()
@@ -1176,6 +1305,7 @@ class CNCApp:
 
     def _refresh_pc_files(self):
         """Quét và nạp danh sách file/thư mục từ máy tính vào Treeview."""
+        prev_sel = [x for x in self.pc_tree.selection() if x != "__UP_PC__"]
         for item in self.pc_tree.get_children():
             self.pc_tree.delete(item)
 
@@ -1195,38 +1325,87 @@ class CNCApp:
         except Exception:
             pass
 
-        # Hiển thị nút quay lại thư mục cha nếu không phải root của ổ đĩa
+        # Hiển thị nút quay lại thư mục cha nếu không phải root của ổ đĩa (icon + tên chung cột #0 -> không chồng chữ!)
+        icons = getattr(self, "_tree_icons", {})
         if folder.parent and folder.parent != folder:
+            up_kw = {"image": icons["folder_up"]} if "folder_up" in icons else {}
             self.pc_tree.insert(
-                "",
-                "end",
-                iid="__UP_PC__",
-                values=("📂 .. [Lên thư mục cha]", "", "")
+                "", "end", iid="__UP_PC__", text="  .. [Lên thư mục cha]",
+                values=("", ""),
+                tags=("folder",), **up_kw
             )
 
         items = self.lnc_client.list_local_files(folder)
         remote_cur = self.cnc_dir_var.get().strip() or "/"
+        shown_count = 0
+        hidden_count = 0
+        pc_files_to_scan = []
         for it in items:
             if it["is_folder"]:
                 exceeds, _ = LNCClient.folder_exceeds_lnc_limit(it["path"], remote_cur)
-                tag_tuple = ("warn_len",) if exceeds else ()
-                suffix = " [>21 LNC]" if exceeds else ""
-                name_display = f"📂 {it['name']}{suffix}"
+                tag_tuple = ("folder_warn",) if exceeds else ("folder",)
+                suffix = " [>21]" if exceeds else ""
+                name_display = f"  {it['name']}{suffix}"
                 size_display = "<DIR>"
+                ico_key = "folder_warn" if exceeds else "folder"
             else:
-                tag_tuple = ()
-                name_display = f"📄 {it['name']}"
+                if Path(it["name"]).suffix.lower() not in self.GCODE_EXTS:
+                    hidden_count += 1
+                    continue
+                p_it = Path(it["path"])
+                try:
+                    st_it = p_it.stat()
+                    cache_k = (it["path"], st_it.st_size, st_it.st_mtime_ns)
+                except OSError:
+                    cache_k = None
+                is_danger = bool(self._pc_hazard_cache.get(cache_k, False)) if cache_k else False
+                file_too_long = self._file_exceeds_lnc_limit(it["name"])
+                if is_danger:
+                    tag_tuple = ("file_danger",)
+                    ico_key = "file_danger"
+                    badges = " [!Z]" + (" [>31]" if file_too_long else "")
+                elif file_too_long:
+                    tag_tuple = ("file_warn",)
+                    ico_key = "file_warn"
+                    badges = " [>31]"
+                else:
+                    tag_tuple = ("file_nc",)
+                    ico_key = "file_nc"
+                    badges = ""
+                name_display = f"  {it['name']}{badges}"
                 size_display = f"{it['size']:,}"
+                if cache_k is not None and cache_k not in self._pc_hazard_cache:
+                    pc_files_to_scan.append((cache_k, it["name"]))
+            shown_count += 1
+            ic_kw = {"image": icons[ico_key]} if ico_key in icons else {}
             self.pc_tree.insert(
-                "",
-                "end",
-                iid=it["path"],
-                values=(name_display, it["date"], size_display),
-                tags=tag_tuple
+                "", "end", iid=it["path"], text=name_display,
+                values=(self._compact_date(it["date"]), size_display),
+                tags=tag_tuple, **ic_kw
             )
 
-        self.pc_count_lbl.config(text=f"{len(items)} mục")
-        self._log(f"Đã cập nhật danh sách máy tính ({len(items)} tệp/thư mục).")
+        if pc_files_to_scan:
+            self._start_pc_hazard_scan(pc_files_to_scan)
+
+        cnt_txt = f"{shown_count} mục" if not hidden_count else f"{shown_count} mục (ẩn {hidden_count})"
+        self.pc_count_lbl.config(text=cnt_txt)
+        self._log(f"Đã cập nhật danh sách máy tính ({shown_count} tệp/thư mục G-code).")
+
+        # Giữ lựa chọn cũ & tự động reload Preview nếu file đang xem vừa bị sửa trên PC
+        keep_ids = [sid for sid in prev_sel if self.pc_tree.exists(sid)]
+        if keep_ids:
+            self._suppress_tree_select = True
+            try:
+                self.pc_tree.selection_set(keep_ids)
+            finally:
+                self._suppress_tree_select = False
+            if self._active_preview_source == "pc" and self._active_preview_ref in keep_ids:
+                p_cur = Path(self._active_preview_ref)
+                if p_cur.exists() and p_cur.is_file():
+                    st = p_cur.stat()
+                    new_sig = (st.st_size, st.st_mtime_ns)
+                    if new_sig != self._active_pc_sig:
+                        self._load_pc_preview_for(p_cur)
 
     def _rename_selected_pc(self):
         """Đổi tên 1 tệp hoặc thư mục trực tiếp trên máy tính (kèm bộ đếm chuẩn LNC)."""
@@ -1634,51 +1813,155 @@ class CNCApp:
         self.cnc_dir_var.set(parent)
         self._refresh_cnc_files()
 
-    def _on_cnc_select(self, event=None):
-        """Khi người dùng chọn tệp/thư mục bên bảng CNC -> Xem trước đường dao từ CNC."""
+    def _apply_tree_file_style(self, tree, item_id: str, base_name: str, is_danger: bool, is_pc: bool = True):
+        """Cập nhật màu nền đỏ đậm + icon nguy hiểm cho file có dao chưa chạm ván hoặc đâm bàn."""
+        if not tree.exists(item_id):
+            return
+        icons = getattr(self, "_tree_icons", {})
+        too_long = self._file_exceeds_lnc_limit(base_name)
+        if is_danger:
+            tag = "file_danger"
+            ico = "file_danger"
+            suffix = " [!Z]" + (" [>31]" if (is_pc and too_long) else "")
+        elif too_long:
+            tag = "file_warn"
+            ico = "file_warn"
+            suffix = " [>31]" if is_pc else ""
+        else:
+            tag = "file_nc"
+            ico = "file_nc"
+            suffix = ""
+        kw: dict[str, Any] = {"tags": (tag,), "text": f"  {base_name}{suffix}"}
+        if ico in icons:
+            kw["image"] = icons[ico]
+        tree.item(item_id, **kw)
+
+    def _start_pc_hazard_scan(self, entries):
+        """Quét ngầm độ sâu Z cho danh sách file G-code PC để tô nền đỏ đậm file nguy hiểm (0 giật UI)."""
+        self._pc_scan_gen += 1
+        gen = self._pc_scan_gen
+
+        def _worker():
+            for cache_k, base_name in entries:
+                if gen != self._pc_scan_gen:
+                    return
+                path_str = cache_k[0]
+                is_danger, _codes = GCodeParser.check_file_z_danger(path_str)
+                self._pc_hazard_cache[cache_k] = is_danger
+                if is_danger and gen == self._pc_scan_gen:
+                    self._schedule_ui(
+                        lambda p=path_str, bn=base_name, g=gen: (
+                            g == self._pc_scan_gen and self._apply_tree_file_style(self.pc_tree, p, bn, True, is_pc=True)
+                        )
+                    )
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _start_cnc_cached_hazard_scan(self, entries):
+        """Kiểm tra ngầm các file CNC đã có sẵn trong preview cache để tô nền đỏ đậm ngay khi mở thư mục."""
+        import tempfile
+        cache_dir = Path(tempfile.gettempdir()) / "cnc_lan_preview_cache"
+
+        def _worker():
+            for sig, item_name in entries:
+                ip_cur, remote_folder, raw_name, meta_size, meta_date = sig
+                cache_key = hashlib.md5(
+                    f"{ip_cur}|{remote_folder}|{raw_name}|{meta_size}|{meta_date}".encode("utf-8")
+                ).hexdigest()[:12]
+                cached_file = cache_dir / cache_key / raw_name
+                if cached_file.exists() and cached_file.stat().st_size > 0:
+                    is_danger, _codes = GCodeParser.check_file_z_danger(cached_file)
+                    self._cnc_hazard_cache[sig] = is_danger
+                    if is_danger:
+                        self._schedule_ui(
+                            lambda nm=item_name: self._apply_tree_file_style(self.cnc_tree, nm, nm, True, is_pc=False)
+                        )
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _load_cnc_preview_for(self, raw_name: str, force_reload: bool = False):
+        """Tải & hiển thị đúng phiên bản tệp từ máy CNC (tách biệt hoàn toàn khỏi PC, chống cache cũ)."""
         if not hasattr(self, "preview_frame") or not self.preview_visible:
             return
-        sel = self.cnc_tree.selection()
-        if not sel or sel[0] == "__UP_CNC__":
-            return
-        raw_name = sel[0].strip().lstrip("/")
+        raw_name = raw_name.strip().lstrip("/")
         p = Path(raw_name)
+        self._preview_req_id += 1
+        req_id = self._preview_req_id
+        self._active_preview_source = "cnc"
+        self._active_preview_ref = raw_name
+        meta = self._cnc_item_meta.get(raw_name, {})
+        meta_size = meta.get("size", "")
+        meta_date = meta.get("date", "")
+        remote_folder = self.cnc_dir_var.get().strip() or "/"
+        ip_cur = self.ip_var.get().strip() or T.DEFAULT_CNC_HOST
+        self._active_cnc_sig = (ip_cur, remote_folder, raw_name, meta_size, meta_date)
+
         if p.suffix.lower() not in (".nc", ".tap", ".gcode", ".txt"):
             self.preview_frame.clear(f"📁 Thư mục CNC: {raw_name}\n(Nhấp vào tệp .nc để xem trước đường cắt)")
             return
 
-        # 1. Kiểm tra nếu tệp đã có sẵn trong thư mục PC hiện tại
-        local_cand = Path(self.current_pc_dir) / raw_name
-        if local_cand.exists() and local_cand.is_file():
-            self.preview_frame.load_file(local_cand)
-            return
-
-        # 2. Hoặc kiểm tra trong bộ nhớ đệm preview cache (kèm hash IP + thư mục để tránh trùng tên file giữa 2 folder)
+        # Cache key kèm IP + thư mục + tên + size + date để tự làm mới khi file cùng tên bị sửa
         import tempfile
         cache_dir = Path(tempfile.gettempdir()) / "cnc_lan_preview_cache"
         cache_dir.mkdir(parents=True, exist_ok=True)
-        remote_folder = self.cnc_dir_var.get().strip() or "/"
-        ip_cur = self.ip_var.get().strip() or T.DEFAULT_CNC_HOST
-        cache_key = hashlib.md5(f"{ip_cur}|{remote_folder}".encode("utf-8")).hexdigest()[:10]
+        cache_key = hashlib.md5(
+            f"{ip_cur}|{remote_folder}|{raw_name}|{meta_size}|{meta_date}".encode("utf-8")
+        ).hexdigest()[:12]
         sub_cache_dir = cache_dir / cache_key
         sub_cache_dir.mkdir(parents=True, exist_ok=True)
         cached_file = sub_cache_dir / raw_name
 
-        if cached_file.exists() and cached_file.stat().st_size > 0:
-            self.preview_frame.load_file(cached_file)
+        if not force_reload and meta_size != "" and cached_file.exists() and cached_file.stat().st_size > 0:
+            self.preview_frame.load_file(
+                cached_file, source_label="CNC", display_name=raw_name, modified_hint=meta_date or None
+            )
+            if self.preview_frame.parsed_data:
+                codes = GCodeParser.get_z_danger_codes(self.preview_frame.parsed_data.get("analysis"))
+                self._cnc_hazard_cache[self._active_cnc_sig] = bool(codes)
+                self._apply_tree_file_style(self.cnc_tree, raw_name, raw_name, bool(codes), is_pc=False)
             return
 
-        # 3. Tải tệp tạm thời từ máy CNC về bộ nhớ đệm để phân tích
+        # Tải trực tiếp từ máy CNC về bộ nhớ đệm riêng cho phiên bản này
         def _fetch_cnc_preview():
-            self._schedule_ui(lambda: self.preview_frame.clear(f"⏳ Đang đọc bản vẽ '{raw_name}' từ máy CNC..."))
+            self._schedule_ui(
+                lambda: req_id == self._preview_req_id and self.preview_frame.clear(
+                    f"⏳ Đang tải bản vẽ '{raw_name}' trực tiếp từ máy CNC..."
+                )
+            )
             client = self.get_active_client()
+            if force_reload and cached_file.exists():
+                try:
+                    cached_file.unlink()
+                except Exception:
+                    pass
             ok, msg = client.download_file_to_pc(raw_name, dest_dir=sub_cache_dir, remote_folder=remote_folder)
-            if ok and cached_file.exists():
-                self._schedule_ui(lambda: self.preview_frame.load_file(cached_file))
-            else:
-                self._schedule_ui(lambda: self.preview_frame.clear(f"Không thể tải bản vẽ '{raw_name}' từ CNC."))
+
+            def _apply():
+                if req_id != self._preview_req_id:
+                    return
+                if ok and cached_file.exists() and cached_file.stat().st_size > 0:
+                    self.preview_frame.load_file(
+                        cached_file, source_label="CNC", display_name=raw_name, modified_hint=meta_date or None
+                    )
+                    if self.preview_frame.parsed_data:
+                        codes = GCodeParser.get_z_danger_codes(self.preview_frame.parsed_data.get("analysis"))
+                        self._cnc_hazard_cache[self._active_cnc_sig] = bool(codes)
+                        self._apply_tree_file_style(self.cnc_tree, raw_name, raw_name, bool(codes), is_pc=False)
+                else:
+                    self.preview_frame.clear(f"Không thể tải bản vẽ '{raw_name}' từ CNC.")
+
+            self._schedule_ui(_apply)
 
         threading.Thread(target=_fetch_cnc_preview, daemon=True).start()
+
+    def _on_cnc_select(self, event=None):
+        """Khi người dùng chọn tệp/thư mục bên bảng CNC -> Xem trước đường dao THẬT từ CNC."""
+        if self._suppress_tree_select or not hasattr(self, "preview_frame") or not self.preview_visible:
+            return
+        sel = self.cnc_tree.selection()
+        if not sel or sel[0] == "__UP_CNC__":
+            return
+        self._load_cnc_preview_for(sel[0], force_reload=False)
 
     def _on_cnc_tree_double_click(self, event=None):
         """Xử lý nhấp đúp chuột vào tệp/thư mục máy CNC để chuyển đổi thư mục."""
@@ -1690,7 +1973,7 @@ class CNCApp:
             return
         item_vals = self.cnc_tree.item(sel, "values")
         disp_name = item_vals[0] if item_vals else sel
-        if "📂" in disp_name or sel.startswith("/"):
+        if self._is_cnc_item_folder(sel):
             clean_sub = sel.strip().lstrip("/")
             cur = self.cnc_dir_var.get().strip().strip("/")
             if cur and cur not in ("/", "ncfiles_0"):
@@ -1699,7 +1982,7 @@ class CNCApp:
                 new_folder = f"/{clean_sub}"
             self.cnc_dir_var.set(new_folder)
             self._refresh_cnc_files()
-        elif "📄" in disp_name:
+        else:
             # Nhấp đúp vào tệp trên CNC -> Hỏi tải nhanh về máy tính
             dest_dir = Path(self.pc_path_var.get().strip() or self.current_pc_dir)
             clean_name = sel.strip().lstrip("/")
@@ -1723,6 +2006,7 @@ class CNCApp:
 
     def _refresh_cnc_files(self):
         """Nạp danh sách file/thư mục thật từ bộ nhớ máy CNC vào Treeview."""
+        prev_sel = [x for x in self.cnc_tree.selection() if x != "__UP_CNC__"]
         raw_dir = self.cnc_dir_var.get().strip() or "/"
         clean_dir = raw_dir.strip().lstrip("/")
         if not clean_dir or clean_dir == "ncfiles_0":
@@ -1749,12 +2033,13 @@ class CNCApp:
                     self.cnc_tree.delete(item)
 
                 # Nếu đang ở thư mục con, hiển thị dòng quay lại thư mục cha
+                icons = getattr(self, "_tree_icons", {})
                 if display_path != "/":
+                    up_kw = {"image": icons["folder_up"]} if "folder_up" in icons else {}
                     self.cnc_tree.insert(
-                        "",
-                        "end",
-                        iid="__UP_CNC__",
-                        values=("📂 .. [Quay lại thư mục cha]", "", "")
+                        "", "end", iid="__UP_CNC__", text="  .. [Quay lại thư mục cha]",
+                        values=("", ""),
+                        tags=("folder",), **up_kw
                     )
 
                 if items:
@@ -1766,25 +2051,80 @@ class CNCApp:
                     self.btn_download_pc.config(state="normal")
 
                     subfolders = ["/"]
+                    self._cnc_item_meta = {}
+                    shown_cnc = 0
+                    hidden_cnc = 0
+                    cnc_cached_to_scan = []
                     for it in items:
                         is_f = it.get("is_folder", False)
-                        name_display = f"📂 {it['name']}" if is_f else f"📄 {it['name']}"
-                        size_display = f"{it.get('size', 0):,}"
+                        self._cnc_item_meta[it["name"]] = {
+                            "size": it.get("size", 0),
+                            "date": it.get("date", ""),
+                            "is_folder": is_f,
+                        }
+                        if is_f:
+                            clean_nm = it["name"].strip().lstrip("/")
+                            too_long = (not clean_nm.isascii()) or (len(clean_nm.encode("utf-8")) > LNCClient.MAX_ROOT_FOLDER_BYTES)
+                            ico_key = "folder_warn" if too_long else "folder"
+                            tag_tuple = ("folder_warn",) if too_long else ("folder",)
+                            size_display = "<DIR>"
+                            disp_text = f"  {it['name']}"
+                        else:
+                            if Path(it["name"]).suffix.lower() not in self.GCODE_EXTS:
+                                hidden_cnc += 1
+                                continue
+                            sig_it = (ip, raw_dir, it["name"], it.get("size", 0), it.get("date", ""))
+                            is_danger = bool(self._cnc_hazard_cache.get(sig_it, False))
+                            file_too_long = self._file_exceeds_lnc_limit(it["name"])
+                            if is_danger:
+                                ico_key = "file_danger"
+                                tag_tuple = ("file_danger",)
+                                disp_text = f"  {it['name']} [!Z]"
+                            elif file_too_long:
+                                ico_key = "file_warn"
+                                tag_tuple = ("file_warn",)
+                                disp_text = f"  {it['name']}"
+                            else:
+                                ico_key = "file_nc"
+                                tag_tuple = ("file_nc",)
+                                disp_text = f"  {it['name']}"
+                            size_display = f"{it.get('size', 0):,}"
+                            if sig_it not in self._cnc_hazard_cache:
+                                cnc_cached_to_scan.append((sig_it, it["name"]))
+                        shown_cnc += 1
+                        ic_kw = {"image": icons[ico_key]} if ico_key in icons else {}
                         self.cnc_tree.insert(
-                            "",
-                            "end",
-                            iid=it["name"],
-                            values=(name_display, it.get("date", ""), size_display)
+                            "", "end", iid=it["name"], text=disp_text,
+                            values=(self._compact_date(it.get("date", "")), size_display),
+                            tags=tag_tuple, **ic_kw
                         )
                         if is_f and display_path == "/":
                             subfolders.append(it["name"] if it["name"].startswith("/") else f"/{it['name']}")
 
+                    if cnc_cached_to_scan:
+                        self._start_cnc_cached_hazard_scan(cnc_cached_to_scan)
+
                     if display_path == "/":
                         self.cnc_dir_cb["values"] = subfolders
 
-                    self.cnc_count_lbl.config(text=f"{len(items)} mục trên CNC")
-                    self._log(f"✔ Đã nạp thư mục '{display_path}' ({len(items)} mục).")
+                    cnc_txt = f"{shown_cnc} mục" if not hidden_cnc else f"{shown_cnc} mục (ẩn {hidden_cnc})"
+                    self.cnc_count_lbl.config(text=cnc_txt)
+                    self._log(f"✔ Đã nạp thư mục '{display_path}' ({shown_cnc} mục G-code).")
+
+                    keep_ids = [sid for sid in prev_sel if self.cnc_tree.exists(sid)]
+                    if keep_ids:
+                        self._suppress_tree_select = True
+                        try:
+                            self.cnc_tree.selection_set(keep_ids)
+                        finally:
+                            self._suppress_tree_select = False
+                        if self._active_preview_source == "cnc" and self._active_preview_ref in keep_ids:
+                            meta = self._cnc_item_meta.get(self._active_preview_ref, {})
+                            new_sig = (ip, raw_dir, self._active_preview_ref, meta.get("size", ""), meta.get("date", ""))
+                            if new_sig != self._active_cnc_sig:
+                                self._load_cnc_preview_for(self._active_preview_ref, force_reload=False)
                 else:
+                    self._cnc_item_meta = {}
                     self.cnc_count_lbl.config(text="0 mục trên CNC")
                     err = getattr(client, "last_error", None)
                     if err:
@@ -1816,9 +2156,7 @@ class CNCApp:
         # Thu thập thông tin các mục cần xóa ngay trên luồng chính (Thread-safe)
         items_to_delete = []
         for item_name in selected:
-            item_vals = self.cnc_tree.item(item_name, "values")
-            disp_name = item_vals[0] if item_vals else item_name
-            is_folder = "📂" in disp_name or item_name.startswith("/")
+            is_folder = self._is_cnc_item_folder(item_name)
             items_to_delete.append((item_name, is_folder))
 
         cur_ip = self.ip_var.get().strip() or T.DEFAULT_CNC_HOST
@@ -2037,9 +2375,7 @@ class CNCApp:
             client = self.get_active_client()
             downloaded = 0
             for idx, name in enumerate(selected, 1):
-                item_vals = self.cnc_tree.item(name, "values")
-                disp_name = item_vals[0] if item_vals else name
-                is_folder = "📂" in disp_name or name.startswith("/")
+                is_folder = self._is_cnc_item_folder(name)
 
                 def _update_prog(i=idx, n=name):
                     self.prog_label.config(text=f"Đang tải [{i}/{total_items}]: {n}...", fg=T.TEAL_TEXT)

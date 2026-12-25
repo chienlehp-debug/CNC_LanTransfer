@@ -1,8 +1,8 @@
 # UTF-8
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(1, 0, 7, 0),
-    prodvers=(1, 0, 7, 0),
+    filevers=(2, 0, 0, 0),
+    prodvers=(2, 0, 0, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -17,12 +17,12 @@ VSVersionInfo(
         '040904B0',
         [StringStruct('CompanyName', 'CLV Design'),
         StringStruct('FileDescription', 'CNC LAN Transfer - Quản Lý & Truyền Tệp Máy CNC'),
-        StringStruct('FileVersion', '1.07'),
+        StringStruct('FileVersion', '2.0'),
         StringStruct('InternalName', 'CNC_LanTransfer'),
         StringStruct('LegalCopyright', 'Copyright (C) 2026 CLV Design'),
         StringStruct('OriginalFilename', 'CNC_LanTransfer.exe'),
         StringStruct('ProductName', 'CNC LAN Transfer'),
-        StringStruct('ProductVersion', '1.07')])
+        StringStruct('ProductVersion', '2.0')])
       ]),
     VarFileInfo([VarStruct('Translation', [1033, 1200])])
   ]
